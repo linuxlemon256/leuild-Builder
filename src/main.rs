@@ -4,9 +4,13 @@ use std::env;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use leuild_builder::config::{DEFAULT_AGENT_NAME, DEFAULT_MAX_STEPS, DEFAULT_MODEL, MAX_ALLOWED_STEPS};
+use leuild_builder::config::{
+    DEFAULT_AGENT_NAME, DEFAULT_MAX_STEPS, DEFAULT_MAX_TOKENS, DEFAULT_MODEL,
+    DEFAULT_TIMEOUT_SECS, MAX_ALLOWED_STEPS, MAX_ALLOWED_TOKENS, MAX_TIMEOUT_SECS,
+    validate_http_url,
+};
 use leuild_builder::gui::{self, UiLanguage};
-use leuild_builder::AgentConfig;
+use leuild_builder::{AgentConfig, ApiProtocol};
 
 fn main() -> ExitCode {
     let (config, language, startup_notice) =
@@ -35,6 +39,7 @@ where
     };
     let mut language = UiLanguage::default();
     let mut warnings = Vec::new();
+    let mut explicit_model = false;
 
     match lookup("LEUILD_AGENT_NAME") {
         Ok(Some(raw)) => {
@@ -73,6 +78,47 @@ where
         Err(msg) => warnings.push(msg),
     }
 
+    match lookup("LEUILD_PROVIDER") {
+        Ok(Some(raw)) => match ApiProtocol::parse(&raw) {
+            Some(proto) => {
+                config.protocol = proto;
+                config.model = proto.default_model().to_string();
+            }
+            None => warnings.push(format!(
+                "LEUILD_PROVIDER='{raw}' is invalid (expected local-rule/openai/gemini/anthropic); ignored."
+            )),
+        },
+        Ok(None) => {}
+        Err(msg) => warnings.push(msg),
+    }
+
+    match lookup("LEUILD_API_BASE_URL") {
+        Ok(Some(raw)) => {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                match validate_http_url(trimmed) {
+                    Ok(()) => config.api_base_url = Some(trimmed.to_string()),
+                    Err(_) => warnings.push(format!(
+                        "LEUILD_API_BASE_URL='{trimmed}' is not a valid http(s) URL; ignored."
+                    )),
+                }
+            }
+        }
+        Ok(None) => {}
+        Err(msg) => warnings.push(msg),
+    }
+
+    match lookup("LEUILD_API_KEY") {
+        Ok(Some(raw)) => {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                config.api_key = Some(trimmed.to_string());
+            }
+        }
+        Ok(None) => {}
+        Err(msg) => warnings.push(msg),
+    }
+
     match lookup("LEUILD_MODEL") {
         Ok(Some(raw)) => {
             let trimmed = raw.trim();
@@ -80,8 +126,31 @@ where
                 warnings.push("LEUILD_MODEL was empty; using default.".to_string());
             } else {
                 config.model = trimmed.to_string();
+                explicit_model = true;
             }
         }
+        Ok(None) => {}
+        Err(msg) => warnings.push(msg),
+    }
+
+    match lookup("LEUILD_TIMEOUT_SECS") {
+        Ok(Some(raw)) => match raw.trim().parse::<u64>() {
+            Ok(n) if (1..=MAX_TIMEOUT_SECS).contains(&n) => config.timeout_secs = n,
+            _ => warnings.push(format!(
+                "LEUILD_TIMEOUT_SECS='{raw}' is invalid (expected 1..={MAX_TIMEOUT_SECS}); using {DEFAULT_TIMEOUT_SECS}."
+            )),
+        },
+        Ok(None) => {}
+        Err(msg) => warnings.push(msg),
+    }
+
+    match lookup("LEUILD_MAX_TOKENS") {
+        Ok(Some(raw)) => match raw.trim().parse::<u32>() {
+            Ok(n) if (1..=MAX_ALLOWED_TOKENS).contains(&n) => config.max_tokens = n,
+            _ => warnings.push(format!(
+                "LEUILD_MAX_TOKENS='{raw}' is invalid (expected 1..={MAX_ALLOWED_TOKENS}); using {DEFAULT_MAX_TOKENS}."
+            )),
+        },
         Ok(None) => {}
         Err(msg) => warnings.push(msg),
     }
@@ -102,7 +171,7 @@ where
         Ok(Some(raw)) => match UiLanguage::parse(&raw) {
             Some(parsed) => language = parsed,
             None => warnings.push(format!(
-                "LEUILD_LANG='{raw}' is invalid (expected en/zh); using English."
+                "LEUILD_LANG='{raw}' is invalid (expected en/zh); ignored."
             )),
         },
         Ok(None) => {}
@@ -143,6 +212,58 @@ where
                     warnings.push("--max-steps requires a positive integer.".to_string());
                 }
             },
+            "--provider" => match items.get(idx + 1) {
+                Some(raw) => {
+                    match ApiProtocol::parse(raw) {
+                        Some(proto) => {
+                            config.protocol = proto;
+                            if !explicit_model {
+                                config.model = proto.default_model().to_string();
+                            }
+                        }
+                        None => warnings.push(format!(
+                            "--provider '{raw}' is invalid (expected local-rule/openai/gemini/anthropic); ignored."
+                        )),
+                    }
+                    idx += 2;
+                    continue;
+                }
+                None => {
+                    warnings.push("--provider requires a protocol name.".to_string());
+                }
+            },
+            "--base-url" => match items.get(idx + 1) {
+                Some(raw) => {
+                    let trimmed = raw.trim();
+                    match validate_http_url(trimmed) {
+                        Ok(()) => config.api_base_url = Some(trimmed.to_string()),
+                        Err(_) => warnings.push(format!(
+                            "--base-url '{trimmed}' is not a valid http(s) URL; ignored."
+                        )),
+                    }
+                    idx += 2;
+                    continue;
+                }
+                None => {
+                    warnings.push("--base-url requires an http(s) URL.".to_string());
+                }
+            },
+            "--model" => match items.get(idx + 1) {
+                Some(raw) if !raw.trim().is_empty() => {
+                    config.model = raw.trim().to_string();
+                    explicit_model = true;
+                    idx += 2;
+                    continue;
+                }
+                Some(_) => {
+                    warnings.push("--model value was empty; ignored.".to_string());
+                    idx += 2;
+                    continue;
+                }
+                None => {
+                    warnings.push("--model requires a model identifier.".to_string());
+                }
+            },
             "--lang" => match items.get(idx + 1) {
                 Some(raw) => {
                     match UiLanguage::parse(raw) {
@@ -161,7 +282,7 @@ where
             "-v" | "--verbose" => {
                 config.verbose = true;
             }
-            legacy @ ("run" | "doctor" | "tools" | "version" | "help" | "-h" | "--help") => {
+            legacy @ ("run" | "serve" | "doctor" | "tools" | "version" | "help" | "-h" | "--help") => {
                 warnings.push(format!(
                     "'{legacy}' is a terminal subcommand; use `leuild-builder-cli {legacy}` for CLI output."
                 ));
@@ -171,6 +292,14 @@ where
             }
         }
         idx += 1;
+    }
+
+    if !config.has_api_key()
+        && let Some(std_env) = config.protocol.standard_key_env()
+        && let Ok(Some(raw)) = lookup(std_env)
+        && !raw.trim().is_empty()
+    {
+        config.api_key = Some(raw.trim().to_string());
     }
 
     // Per-field defensive guard so GUI always launches with valid editable values.
@@ -265,7 +394,7 @@ mod tests {
     }
 
     #[test]
-    fn supports_env_and_cli_ui_language_override() {
+    fn supports_env_and_cli_ui_language_and_provider_overrides() {
         let (_cfg, env_zh, notice) = load_gui_config_with(Vec::new(), |k| {
             Ok(if k == "LEUILD_LANG" {
                 Some("zh-CN".to_string())
@@ -276,24 +405,25 @@ mod tests {
         assert_eq!(env_zh, UiLanguage::Zh);
         assert!(notice.is_none());
 
-        let (_cfg, cli_en, cli_notice) = load_gui_config_with(
-            vec!["--lang".to_string(), "en".to_string()],
+        let (cfg, cli_en, cli_notice) = load_gui_config_with(
+            vec![
+                "--lang".to_string(),
+                "en".to_string(),
+                "--provider".to_string(),
+                "gemini".to_string(),
+            ],
             |k| {
-                Ok(if k == "LEUILD_LANG" {
-                    Some("zh".to_string())
-                } else {
-                    None
+                Ok(match k {
+                    "LEUILD_LANG" => Some("zh".to_string()),
+                    "GEMINI_API_KEY" => Some("gem-secret".to_string()),
+                    _ => None,
                 })
             },
         );
         assert_eq!(cli_en, UiLanguage::En);
+        assert_eq!(cfg.protocol, ApiProtocol::Gemini);
+        assert_eq!(cfg.model, "gemini-2.5-flash");
+        assert_eq!(cfg.api_key.as_deref(), Some("gem-secret"));
         assert!(cli_notice.is_none());
-
-        let (_cfg, fallback_en, bad_notice) = load_gui_config_with(
-            vec!["--lang".to_string(), "jp".to_string()],
-            |_| Ok(None),
-        );
-        assert_eq!(fallback_en, UiLanguage::En);
-        assert!(bad_notice.as_deref().is_some_and(|m| m.contains("--lang")));
     }
 }

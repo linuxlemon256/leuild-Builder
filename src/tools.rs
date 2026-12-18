@@ -4,21 +4,25 @@ use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
 use crate::error::{AgentError, Result};
 
 const MAX_WORKSPACE_ENTRIES: usize = 50;
 /// Maximum number of bytes read by [`ReadFileTool`].
 pub const MAX_READ_BYTES: u64 = 64 * 1024;
 
-/// Static metadata describing a registered tool.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Static metadata describing a registered tool, including its JSON Schema.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolSpec {
     pub name: String,
     pub description: String,
+    pub parameters_schema: Value,
 }
 
 /// Structured and raw input passed to a tool invocation.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolInput {
     pub raw: String,
     pub args: BTreeMap<String, String>,
@@ -32,6 +36,32 @@ impl ToolInput {
         }
     }
 
+    /// Converts a JSON value (typically an object returned by an LLM tool call) into [`ToolInput`].
+    pub fn from_json_value(value: &Value) -> Self {
+        let mut input = Self::default();
+        match value {
+            Value::Object(map) => {
+                input.raw = value.to_string();
+                for (k, v) in map {
+                    let rendered = match v {
+                        Value::String(s) => s.clone(),
+                        Value::Null => String::new(),
+                        other => other.to_string(),
+                    };
+                    input.args.insert(k.clone(), rendered);
+                }
+            }
+            Value::String(s) => {
+                input.raw = s.clone();
+            }
+            Value::Null => {}
+            other => {
+                input.raw = other.to_string();
+            }
+        }
+        input
+    }
+
     pub fn with_arg(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
         self.args.insert(key.into(), value.into());
         self
@@ -43,7 +73,7 @@ impl ToolInput {
 }
 
 /// Result payload returned by a tool to the agent loop.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolOutput {
     pub content: String,
     pub is_error: bool,
@@ -145,6 +175,16 @@ impl Tool for EchoTool {
         ToolSpec {
             name: "echo".to_string(),
             description: "Echo back provided text for pipeline verification".to_string(),
+            parameters_schema: json!({
+                "type": "object",
+                "properties": {
+                    "text": {
+                        "type": "string",
+                        "description": "Text to echo back"
+                    }
+                },
+                "required": ["text"]
+            }),
         }
     }
 
@@ -174,6 +214,10 @@ impl Tool for WorkspaceInfoTool {
         ToolSpec {
             name: "workspace_info".to_string(),
             description: "Inspect top-level files and directories in the workspace".to_string(),
+            parameters_schema: json!({
+                "type": "object",
+                "properties": {}
+            }),
         }
     }
 
@@ -250,6 +294,16 @@ impl Tool for ReadFileTool {
         ToolSpec {
             name: "read_file".to_string(),
             description: "Read a UTF-8 text file located within the workspace root".to_string(),
+            parameters_schema: json!({
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Relative UTF-8 file path inside workspace_root"
+                    }
+                },
+                "required": ["path"]
+            }),
         }
     }
 
@@ -393,24 +447,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_registry_contains_expected_tools() {
+    fn default_registry_contains_expected_tools_and_schemas() {
         let registry = ToolRegistry::with_defaults();
-        let names: Vec<String> = registry.specs().into_iter().map(|s| s.name).collect();
+        let specs = registry.specs();
+        let names: Vec<&str> = specs.iter().map(|s| s.name.as_str()).collect();
         assert_eq!(names, vec!["echo", "read_file", "workspace_info"]);
+        assert_eq!(specs[1].parameters_schema["required"][0], "path");
         assert!(format!("{registry:?}").contains("read_file"));
     }
 
     #[test]
-    fn echo_tool_validates_non_empty_input() {
+    fn echo_tool_validates_non_empty_input_and_json_conversion() {
         let registry = ToolRegistry::with_defaults();
         let ctx = ToolContext {
             workspace_root: PathBuf::from("."),
         };
 
+        let input = ToolInput::from_json_value(&json!({"text": "hello json"}));
         let ok = registry
-            .execute("echo", &ToolInput::from_raw("hello agent"), &ctx)
+            .execute("echo", &input, &ctx)
             .expect("echo should succeed");
-        assert_eq!(ok.content, "hello agent");
+        assert_eq!(ok.content, "hello json");
 
         let err = registry.execute("echo", &ToolInput::from_raw("   "), &ctx);
         assert!(matches!(err, Err(AgentError::ToolExecution { .. })));

@@ -1,10 +1,14 @@
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
 use crate::config::AgentConfig;
 use crate::error::{AgentError, Result};
 use crate::provider::{AgentAction, Message, Provider, ProviderRequest};
 use crate::tools::{ToolContext, ToolRegistry};
 
 /// Single recorded iteration of the agent loop.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StepRecord {
     pub step: usize,
     pub action: String,
@@ -12,7 +16,7 @@ pub struct StepRecord {
 }
 
 /// Output summary produced by [`Agent::run`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunReport {
     pub final_answer: String,
     pub steps: Vec<StepRecord>,
@@ -64,7 +68,7 @@ impl<P: Provider> Agent<P> {
 
         let mut messages = vec![
             Message::system(format!(
-                "You are {}, a working agent operating inside workspace {}.",
+                "You are {}, a working agent operating inside workspace {}. Use the provided tools when needed and answer concisely.",
                 self.config.agent_name,
                 self.config.workspace_root.display()
             )),
@@ -91,18 +95,34 @@ impl<P: Provider> Agent<P> {
                         steps,
                     });
                 }
-                AgentAction::CallTool { name, input } => {
-                    messages.push(Message::assistant(format!(
-                        "call_tool({name}, raw={:?}, args={:?})",
-                        input.raw, input.args
-                    )));
+                AgentAction::CallTool {
+                    call_id,
+                    name,
+                    input,
+                    thought_signature,
+                } => {
+                    let mut args: BTreeMap<String, String> = input.args.clone();
+                    if args.is_empty() && !input.raw.trim().is_empty() {
+                        args.insert("input".to_string(), input.raw.clone());
+                    }
+
+                    messages.push(Message::assistant_tool_call(
+                        call_id.clone(),
+                        name.clone(),
+                        args,
+                        thought_signature,
+                    ));
                     let output = self.tools.execute(&name, &input, &ctx)?;
                     let observation = if output.is_error {
                         format!("[tool error] {}", output.content)
                     } else {
                         output.content
                     };
-                    messages.push(Message::tool(name.clone(), observation.clone()));
+                    messages.push(Message::tool_result(
+                        call_id,
+                        name.clone(),
+                        observation.clone(),
+                    ));
                     steps.push(StepRecord {
                         step,
                         action: format!("call_tool:{name}"),
@@ -121,6 +141,7 @@ mod tests {
     use super::*;
     use crate::provider::LocalRuleProvider;
     use crate::tools::{Tool, ToolInput, ToolOutput, ToolSpec};
+    use serde_json::json;
 
     struct SoftErrorTool;
 
@@ -129,6 +150,7 @@ mod tests {
             ToolSpec {
                 name: "soft_fail".to_string(),
                 description: "Returns a recoverable ToolOutput::error".to_string(),
+                parameters_schema: json!({"type": "object", "properties": {}}),
             }
         }
 
@@ -154,8 +176,10 @@ mod tests {
                 return Ok(AgentAction::FinalAnswer(format!("handled: {}", obs.content)));
             }
             Ok(AgentAction::CallTool {
+                call_id: Some("call_soft_1".to_string()),
                 name: "soft_fail".to_string(),
                 input: ToolInput::default(),
+                thought_signature: None,
             })
         }
     }
@@ -203,6 +227,9 @@ mod tests {
             report.steps[0].observation.as_deref(),
             Some("[tool error] recoverable problem")
         );
-        assert_eq!(report.final_answer, "handled: [tool error] recoverable problem");
+        assert_eq!(
+            report.final_answer,
+            "handled: [tool error] recoverable problem"
+        );
     }
 }

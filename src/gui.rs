@@ -7,9 +7,13 @@ use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke, Vec2};
 
 use crate::agent::{Agent, StepRecord};
 use crate::cli::{self, Command};
-use crate::config::{AgentConfig, MAX_ALLOWED_STEPS};
+use crate::config::{
+    AgentConfig, ApiProtocol, DEFAULT_SERVER_BIND, MAX_ALLOWED_STEPS, MAX_ALLOWED_TOKENS,
+    MAX_TIMEOUT_SECS,
+};
 use crate::error::AgentError;
-use crate::provider::{LocalRuleProvider, Provider};
+use crate::llm::DynamicProvider;
+use crate::server::{ServerConfig, ServerHandle, start_server};
 use crate::tools::{ToolRegistry, ToolSpec};
 
 /// Display language for the desktop workbench UI.
@@ -23,9 +27,13 @@ pub enum UiLanguage {
 impl UiLanguage {
     /// Parses a language code from CLI flags or `LEUILD_LANG`.
     pub fn parse(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "en" | "en-us" | "en_us" | "english" => Some(Self::En),
-            "zh" | "zh-cn" | "zh_cn" | "zh-hans" | "cn" | "chinese" | "中文" => Some(Self::Zh),
+        let normalized = raw.trim().to_ascii_lowercase();
+        let base = normalized.split('.').next().unwrap_or("");
+        match base {
+            "en" | "en-us" | "en_us" | "en-gb" | "en_gb" | "english" => Some(Self::En),
+            "zh" | "zh-cn" | "zh_cn" | "zh-hans" | "zh_hans" | "cn" | "chinese" | "中文" => {
+                Some(Self::Zh)
+            }
             _ => None,
         }
     }
@@ -49,6 +57,15 @@ impl UiLanguage {
             Self::En => en,
             Self::Zh => zh,
         }
+    }
+}
+
+fn protocol_label(protocol: ApiProtocol, lang: UiLanguage) -> &'static str {
+    match protocol {
+        ApiProtocol::LocalRule => lang.text("Local (Offline)", "本地规则（离线）"),
+        ApiProtocol::OpenAiCompatible => lang.text("OpenAI Compatible", "OpenAI 兼容"),
+        ApiProtocol::Gemini => lang.text("Gemini Native", "Gemini 原生"),
+        ApiProtocol::Anthropic => lang.text("Anthropic Native", "Anthropic 原生"),
     }
 }
 
@@ -114,21 +131,37 @@ struct InFlightRun {
 pub struct GuiState {
     pub workspace_input: String,
     pub agent_name_input: String,
+    pub protocol: ApiProtocol,
+    pub api_base_url_input: String,
+    pub api_key_input: String,
+    pub show_api_key: bool,
     pub model_name: String,
+    pub timeout_secs: u64,
+    pub max_tokens: u32,
     pub max_steps: usize,
     pub verbose: bool,
     pub dark_mode: bool,
     pub language: UiLanguage,
+    pub server_bind_input: String,
+    pub server_token_input: String,
+    pub show_server_token: bool,
     pub task_input: String,
     pub banner_notice: Option<String>,
     pub entries: Vec<TranscriptEntry>,
     pub tool_specs: Vec<ToolSpec>,
     next_entry_id: usize,
     in_flight: Option<InFlightRun>,
+    server_handle: Option<ServerHandle>,
     needs_input_focus: bool,
     cached_ws_path: String,
     cached_ws_status: WorkspaceStatus,
     last_copied_entry_id: Option<usize>,
+}
+
+impl Drop for GuiState {
+    fn drop(&mut self) {
+        self.stop_local_server();
+    }
 }
 
 impl GuiState {
@@ -144,22 +177,42 @@ impl GuiState {
         let registry = ToolRegistry::with_defaults();
         let workspace_input = config.workspace_root.display().to_string();
         let initial_ws_status = WorkspaceStatus::check(&workspace_input);
+        let default_bind = env::var("LEUILD_SERVER_BIND")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| DEFAULT_SERVER_BIND.to_string());
+        let default_token = env::var("LEUILD_SERVER_TOKEN")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .unwrap_or_default();
+
         Self {
             cached_ws_path: workspace_input.clone(),
             cached_ws_status: initial_ws_status,
             workspace_input,
             agent_name_input: config.agent_name,
+            protocol: config.protocol,
+            api_base_url_input: config.api_base_url.unwrap_or_default(),
+            api_key_input: config.api_key.unwrap_or_default(),
+            show_api_key: false,
             model_name: config.model,
+            timeout_secs: config.timeout_secs.max(1),
+            max_tokens: config.max_tokens.max(1),
             max_steps: config.max_steps.clamp(1, MAX_ALLOWED_STEPS),
             verbose: config.verbose,
             dark_mode: false,
             language,
+            server_bind_input: default_bind,
+            server_token_input: default_token,
+            show_server_token: false,
             task_input: String::new(),
             banner_notice: startup_notice,
             entries: Vec::new(),
             tool_specs: registry.specs(),
             next_entry_id: 1,
             in_flight: None,
+            server_handle: None,
             needs_input_focus: true,
             last_copied_entry_id: None,
         }
@@ -169,12 +222,78 @@ impl GuiState {
         self.language = self.language.toggle();
     }
 
+    /// Switches active API protocol and updates the model field if it still held
+    /// the previous protocol's default model.
+    pub fn set_protocol(&mut self, next: ApiProtocol) {
+        if self.protocol == next {
+            return;
+        }
+        let prev_default_model = self.protocol.default_model();
+        self.protocol = next;
+        if self.model_name.trim().is_empty() || self.model_name.trim() == prev_default_model {
+            self.model_name = next.default_model().to_string();
+        }
+    }
+
     pub fn is_running(&self) -> bool {
         self.in_flight.is_some()
     }
 
     pub fn in_flight_prompt(&self) -> Option<&str> {
         self.in_flight.as_ref().map(|run| run.prompt.as_str())
+    }
+
+    pub fn is_server_running(&self) -> bool {
+        self.server_handle
+            .as_ref()
+            .is_some_and(ServerHandle::is_running)
+    }
+
+    pub fn server_url(&self) -> Option<String> {
+        self.server_handle.as_ref().map(ServerHandle::base_url)
+    }
+
+    /// Starts the local HTTP/1.1 API server using the current sidebar settings.
+    pub fn start_local_server(&mut self) {
+        if self.is_server_running() {
+            return;
+        }
+        self.banner_notice = None;
+        let agent_config = match self.build_config() {
+            Ok(cfg) => cfg,
+            Err(err) => {
+                self.banner_notice = Some(err.to_string());
+                return;
+            }
+        };
+        let auth_token = {
+            let trimmed = self.server_token_input.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        };
+        let server_cfg = ServerConfig {
+            bind_addr: self.server_bind_input.trim().to_string(),
+            auth_token,
+            agent_config,
+        };
+        match start_server(server_cfg) {
+            Ok(handle) => {
+                self.server_handle = Some(handle);
+            }
+            Err(err) => {
+                self.banner_notice = Some(err.to_string());
+            }
+        }
+    }
+
+    /// Stops the local HTTP API server and releases its listening port.
+    pub fn stop_local_server(&mut self) {
+        if let Some(mut handle) = self.server_handle.take() {
+            handle.stop();
+        }
     }
 
     /// Returns cached workspace health, re-checking the filesystem only when
@@ -194,11 +313,32 @@ impl GuiState {
     }
 
     pub fn build_config(&self) -> crate::Result<AgentConfig> {
+        let base_url = {
+            let trimmed = self.api_base_url_input.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        };
+        let api_key = {
+            let trimmed = self.api_key_input.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        };
         let config = AgentConfig {
             agent_name: self.agent_name_input.trim().to_string(),
             workspace_root: PathBuf::from(self.workspace_input.trim()),
             max_steps: self.max_steps,
+            protocol: self.protocol,
+            api_base_url: base_url,
+            api_key,
             model: self.model_name.trim().to_string(),
+            timeout_secs: self.timeout_secs.clamp(1, MAX_TIMEOUT_SECS),
+            max_tokens: self.max_tokens.clamp(1, MAX_ALLOWED_TOKENS),
             verbose: self.verbose,
         };
         config.validate()?;
@@ -253,7 +393,7 @@ impl GuiState {
         });
     }
 
-    /// Submits `prompt` on a background thread so the UI never blocks.
+    /// Submits `prompt` on a background thread using the active protocol/provider.
     pub fn submit_task(&mut self, prompt: String, repaint_ctx: Option<egui::Context>) {
         if self.is_running() {
             return;
@@ -281,9 +421,10 @@ impl GuiState {
 
         let worker_prompt = trimmed.clone();
         self.spawn_worker(trimmed, repaint_ctx, move || {
-            match Agent::new(config, LocalRuleProvider, ToolRegistry::with_defaults())
-                .and_then(|agent| agent.run(&worker_prompt))
-            {
+            let outcome = DynamicProvider::from_config(&config)
+                .and_then(|provider| Agent::new(config, provider, ToolRegistry::with_defaults()))
+                .and_then(|agent| agent.run(&worker_prompt));
+            match outcome {
                 Ok(report) => EntryOutcome::Success {
                     answer: report.final_answer,
                     steps: report.steps,
@@ -595,6 +736,17 @@ impl DesktopApp {
                             .color(status_color),
                     );
 
+                    if let Some(url) = self.state.server_url() {
+                        ui.label(
+                            RichText::new("API ON")
+                                .monospace()
+                                .size(11.5)
+                                .strong()
+                                .color(p.accent),
+                        )
+                        .on_hover_text(url);
+                    }
+
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                         ui.label(
                             RichText::new("leuild-Builder")
@@ -612,7 +764,7 @@ impl DesktopApp {
                             egui::Label::new(
                                 RichText::new(format!(
                                     "· {} / {}",
-                                    LocalRuleProvider.name(),
+                                    self.state.protocol.as_str(),
                                     self.state.model_name
                                 ))
                                 .size(12.0)
@@ -635,9 +787,9 @@ impl DesktopApp {
         let lang = self.state.language;
         egui::Panel::left("workbench_rail")
             .resizable(true)
-            .default_size(286.0)
-            .min_size(240.0)
-            .max_size(380.0)
+            .default_size(292.0)
+            .min_size(245.0)
+            .max_size(400.0)
             .frame(frame)
             .show(ui, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
@@ -672,6 +824,151 @@ impl DesktopApp {
                             }
                         });
                     });
+
+                    hairline(ui, p);
+
+                    section_heading(ui, lang.text("API PROVIDER", "模型接口"), p);
+                    let mut chosen = self.state.protocol;
+                    egui::ComboBox::from_id_salt("protocol_selector")
+                        .width(ui.available_width())
+                        .selected_text(protocol_label(chosen, lang))
+                        .show_ui(ui, |ui| {
+                            for proto in ApiProtocol::ALL {
+                                ui.selectable_value(&mut chosen, proto, protocol_label(proto, lang));
+                            }
+                        });
+                    if chosen != self.state.protocol {
+                        self.state.set_protocol(chosen);
+                    }
+
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(lang.text("Model", "模型名称"))
+                            .size(12.0)
+                            .color(p.ink_secondary),
+                    );
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.state.model_name)
+                            .desired_width(f32::INFINITY)
+                            .hint_text(self.state.protocol.default_model()),
+                    );
+
+                    if self.state.protocol.is_remote() {
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(lang.text("Base URL (optional)", "接口地址（可选）"))
+                                .size(12.0)
+                                .color(p.ink_secondary),
+                        );
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.state.api_base_url_input)
+                                .desired_width(f32::INFINITY)
+                                .hint_text(self.state.protocol.default_base_url()),
+                        );
+
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(lang.text("API Key", "API 密钥"))
+                                    .size(12.0)
+                                    .color(p.ink_secondary),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    let toggle_txt = if self.state.show_api_key {
+                                        lang.text("Hide", "隐藏")
+                                    } else {
+                                        lang.text("Show", "显示")
+                                    };
+                                    if ui.small_button(toggle_txt).clicked() {
+                                        self.state.show_api_key = !self.state.show_api_key;
+                                    }
+                                },
+                            );
+                        });
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.state.api_key_input)
+                                .password(!self.state.show_api_key)
+                                .desired_width(f32::INFINITY)
+                                .hint_text(lang.text("Never saved to disk", "仅内存保存，不落盘")),
+                        );
+                    }
+
+                    hairline(ui, p);
+
+                    section_heading(ui, lang.text("LOCAL API SERVER", "本地服务接口"), p);
+                    let server_running = self.state.is_server_running();
+                    ui.label(
+                        RichText::new(lang.text("Bind address", "监听地址"))
+                            .size(12.0)
+                            .color(p.ink_secondary),
+                    );
+                    ui.add_enabled(
+                        !server_running,
+                        egui::TextEdit::singleline(&mut self.state.server_bind_input)
+                            .desired_width(f32::INFINITY)
+                            .hint_text(DEFAULT_SERVER_BIND),
+                    );
+
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(lang.text("Bearer token (optional)", "鉴权令牌（可选）"))
+                                .size(12.0)
+                                .color(p.ink_secondary),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let toggle_txt = if self.state.show_server_token {
+                                lang.text("Hide", "隐藏")
+                            } else {
+                                lang.text("Show", "显示")
+                            };
+                            if ui.small_button(toggle_txt).clicked() {
+                                self.state.show_server_token = !self.state.show_server_token;
+                            }
+                        });
+                    });
+                    ui.add_enabled(
+                        !server_running,
+                        egui::TextEdit::singleline(&mut self.state.server_token_input)
+                            .password(!self.state.show_server_token)
+                            .desired_width(f32::INFINITY)
+                            .hint_text(lang.text("Empty = loopback open", "留空仅限本机免鉴权")),
+                    );
+
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        if server_running {
+                            if ui.button(lang.text("Stop Server", "停止服务")).clicked() {
+                                self.state.stop_local_server();
+                            }
+                            if let Some(url) = self.state.server_url() {
+                                if ui.small_button(lang.text("Copy URL", "复制地址")).clicked() {
+                                    ui.ctx().copy_text(url);
+                                }
+                            }
+                        } else if ui.button(lang.text("Start Server", "启动服务")).clicked() {
+                            self.state.start_local_server();
+                        }
+                    });
+                    if let Some(url) = self.state.server_url() {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!("● {url}"))
+                                    .monospace()
+                                    .size(11.5)
+                                    .color(p.ok_ink),
+                            )
+                            .wrap(),
+                        );
+                    } else {
+                        ui.label(
+                            RichText::new(lang.text("○ Stopped", "○ 未启动"))
+                                .size(11.5)
+                                .color(p.ink_secondary),
+                        );
+                    }
 
                     hairline(ui, p);
 
@@ -907,7 +1204,15 @@ impl DesktopApp {
                         if idx > 0 {
                             hairline(ui, p);
                         }
-                        render_entry(ui, entry, show_trace, last_copied, lang, p, &mut copied_event);
+                        render_entry(
+                            ui,
+                            entry,
+                            show_trace,
+                            last_copied,
+                            lang,
+                            p,
+                            &mut copied_event,
+                        );
                     }
 
                     if let Some((entry_id, text)) = copied_event {
@@ -950,8 +1255,8 @@ impl DesktopApp {
         ui.add(
             egui::Label::new(
                 RichText::new(lang.text(
-                    "Enter a task in the bottom bar or launch a starter directive below. Built-in tools run offline inside the selected workspace.",
-                    "在下方输入任务，或点击快捷入口运行内置离线工具循环。所有内置工具均在选定工作区内安全运行。",
+                    "Run offline tools or connect an OpenAI-compatible, Gemini, or Anthropic API in the left rail. You can also expose a local HTTP API server.",
+                    "可在离线模式下运行内置工具，或在左侧接入 OpenAI 兼容、Gemini 或 Anthropic 模型接口，也可一键启动本地 HTTP API 服务。",
                 ))
                 .size(13.5)
                 .color(p.ink_secondary),
@@ -1001,35 +1306,21 @@ impl DesktopApp {
         ui.add_space(22.0);
         hairline(ui, p);
         ui.label(
-            RichText::new(lang.text("STARTER DIRECTIVES", "内置示例指令"))
+            RichText::new(lang.text("LOCAL HTTP API ROUTES", "本地 HTTP API 路由"))
                 .size(11.0)
                 .strong()
                 .color(p.ink_secondary),
         );
         ui.add_space(6.0);
-        for (cmd_en, cmd_zh, detail_en, detail_zh) in [
-            (
-                "/workspace",
-                "/workspace",
-                "Inspect top-level files and directories in workspace_root",
-                "列出工作区根目录的顶层文件与目录",
-            ),
-            (
-                "/read <relative-path>",
-                "/read <相对路径>",
-                "Read a UTF-8 file strictly inside workspace_root (max 64 KiB)",
-                "安全读取工作区内的 UTF-8 文本文件（上限 64 KiB）",
-            ),
-            (
-                "/echo <text>",
-                "/echo <文本>",
-                "Echo text through the tool registry for pipeline checks",
-                "通过工具注册表回显文本，验证执行链路",
-            ),
+        for (route, detail_en, detail_zh) in [
+            ("GET /health", "Liveness and active model/workspace status", "存活探测与当前模型/工作区状态"),
+            ("GET /tools", "List registered tools and JSON Schemas", "列出已注册工具及 JSON Schema"),
+            ("GET /v1/config", "Redacted runtime configuration summary", "查看脱敏后的当前运行配置"),
+            ("POST /run", "Execute an agent task with JSON {\"task\": \"...\"}", "提交 JSON {\"task\": \"...\"} 执行任务"),
         ] {
             ui.horizontal_wrapped(|ui| {
                 ui.label(
-                    RichText::new(lang.text(cmd_en, cmd_zh))
+                    RichText::new(route)
                         .monospace()
                         .strong()
                         .size(12.5)
@@ -1228,7 +1519,7 @@ pub fn launch_with_language(
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(format!("leuild-Builder v{}", env!("CARGO_PKG_VERSION")))
-            .with_inner_size([1120.0, 720.0])
+            .with_inner_size([1160.0, 740.0])
             .with_min_inner_size([780.0, 520.0]),
         ..eframe::NativeOptions::default()
     };
@@ -1260,7 +1551,7 @@ mod tests {
     fn ui_language_parses_toggles_and_localizes_labels() {
         assert_eq!(UiLanguage::default(), UiLanguage::En);
         assert_eq!(UiLanguage::parse("en"), Some(UiLanguage::En));
-        assert_eq!(UiLanguage::parse("zh-CN"), Some(UiLanguage::Zh));
+        assert_eq!(UiLanguage::parse("zh-CN.UTF-8"), Some(UiLanguage::Zh));
         assert_eq!(UiLanguage::parse("中文"), Some(UiLanguage::Zh));
         assert_eq!(UiLanguage::parse("fr"), None);
 
@@ -1268,8 +1559,43 @@ mod tests {
         assert_eq!(UiLanguage::Zh.toggle(), UiLanguage::En);
         assert_eq!(UiLanguage::En.switch_button_label(), "中文");
         assert_eq!(UiLanguage::Zh.switch_button_label(), "EN");
-        assert_eq!(WorkspaceStatus::Ready.label(UiLanguage::En), "Ready (directory)");
-        assert_eq!(WorkspaceStatus::Ready.label(UiLanguage::Zh), "就绪（目录有效）");
+        assert_eq!(
+            WorkspaceStatus::Ready.label(UiLanguage::En),
+            "Ready (directory)"
+        );
+        assert_eq!(
+            WorkspaceStatus::Ready.label(UiLanguage::Zh),
+            "就绪（目录有效）"
+        );
+    }
+
+    #[test]
+    fn protocol_switch_updates_default_model_and_local_server_starts_stops() {
+        let mut state = GuiState::new(AgentConfig::default(), None);
+        assert_eq!(state.protocol, ApiProtocol::LocalRule);
+        assert_eq!(state.model_name, "local-rule-v1");
+
+        state.set_protocol(ApiProtocol::Gemini);
+        assert_eq!(state.model_name, "gemini-2.5-flash");
+
+        state.set_protocol(ApiProtocol::Anthropic);
+        assert_eq!(state.model_name, "claude-sonnet-4-5");
+
+        state.set_protocol(ApiProtocol::LocalRule);
+        assert_eq!(state.model_name, "local-rule-v1");
+
+        state.server_bind_input = "127.0.0.1:0".to_string();
+        state.start_local_server();
+        assert!(state.is_server_running());
+        let url = state.server_url().expect("server should expose URL");
+
+        let resp = ureq::get(&format!("{url}/health"))
+            .call()
+            .expect("health endpoint should answer");
+        assert_eq!(resp.status().as_u16(), 200);
+
+        state.stop_local_server();
+        assert!(!state.is_server_running());
     }
 
     #[test]
@@ -1323,7 +1649,6 @@ mod tests {
             Some("Task prompt must not be empty.")
         );
 
-        // Invalid config error surfaces as EntryOutcome::Error without spawning a worker.
         state.agent_name_input = "   ".to_string();
         state.submit_task("/echo hi".to_string(), None);
         assert!(!state.is_running());

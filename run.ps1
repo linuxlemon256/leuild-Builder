@@ -20,8 +20,9 @@ Examples:
   .\run.ps1 build --release
   .\run.ps1 test
   .\run.ps1 run
-  .\run.ps1 run --workspace .
+  .\run.ps1 run --workspace . --lang zh
   .\run.ps1 cli doctor
+  .\run.ps1 cli serve --port 8787 --workspace .
   .\run.ps1 cli tools
   .\run.ps1 cli run --verbose "/workspace"
   .\run.ps1 cli run --verbose "/read Cargo.toml"

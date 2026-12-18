@@ -1,10 +1,14 @@
+use std::collections::BTreeMap;
 use std::fmt;
+
+use serde::{Deserialize, Serialize};
 
 use crate::error::{AgentError, Result};
 use crate::tools::{ToolInput, ToolSpec};
 
 /// Role associated with a conversation message.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Role {
     System,
     User,
@@ -30,11 +34,15 @@ impl fmt::Display for Role {
 }
 
 /// Single message in an agent conversation trace.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Message {
     pub role: Role,
     pub content: String,
     pub tool_name: Option<String>,
+    pub tool_call_id: Option<String>,
+    pub tool_args: Option<BTreeMap<String, String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thought_signature: Option<String>,
 }
 
 impl Message {
@@ -43,6 +51,9 @@ impl Message {
             role: Role::System,
             content: content.into(),
             tool_name: None,
+            tool_call_id: None,
+            tool_args: None,
+            thought_signature: None,
         }
     }
 
@@ -51,6 +62,9 @@ impl Message {
             role: Role::User,
             content: content.into(),
             tool_name: None,
+            tool_call_id: None,
+            tool_args: None,
+            thought_signature: None,
         }
     }
 
@@ -59,6 +73,28 @@ impl Message {
             role: Role::Assistant,
             content: content.into(),
             tool_name: None,
+            tool_call_id: None,
+            tool_args: None,
+            thought_signature: None,
+        }
+    }
+
+    /// Records a structured assistant tool-call turn for multi-protocol LLM serialization.
+    pub fn assistant_tool_call(
+        call_id: Option<String>,
+        tool_name: impl Into<String>,
+        args: BTreeMap<String, String>,
+        thought_signature: Option<String>,
+    ) -> Self {
+        let name = tool_name.into();
+        let content = format!("call_tool({name}, args={args:?})");
+        Self {
+            role: Role::Assistant,
+            content,
+            tool_name: Some(name),
+            tool_call_id: call_id,
+            tool_args: Some(args),
+            thought_signature,
         }
     }
 
@@ -67,6 +103,25 @@ impl Message {
             role: Role::Tool,
             content: content.into(),
             tool_name: Some(tool_name.into()),
+            tool_call_id: None,
+            tool_args: None,
+            thought_signature: None,
+        }
+    }
+
+    /// Records a structured tool observation linked to an optional tool-call ID.
+    pub fn tool_result(
+        call_id: Option<String>,
+        tool_name: impl Into<String>,
+        content: impl Into<String>,
+    ) -> Self {
+        Self {
+            role: Role::Tool,
+            content: content.into(),
+            tool_name: Some(tool_name.into()),
+            tool_call_id: call_id,
+            tool_args: None,
+            thought_signature: None,
         }
     }
 }
@@ -74,7 +129,12 @@ impl Message {
 /// Next step decided by a [`Provider`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AgentAction {
-    CallTool { name: String, input: ToolInput },
+    CallTool {
+        call_id: Option<String>,
+        name: String,
+        input: ToolInput,
+        thought_signature: Option<String>,
+    },
     FinalAnswer(String),
 }
 
@@ -92,12 +152,7 @@ pub trait Provider {
     fn next_action(&self, request: &ProviderRequest<'_>) -> Result<AgentAction>;
 }
 
-/// Zero-dependency deterministic provider for offline verification and scaffolding.
-///
-/// Supported starter directives:
-/// - `/workspace` (aliases: `workspace`, `inspect workspace`) -> calls `workspace_info`
-/// - `/read <relative-path>` -> calls `read_file`
-/// - `/echo <text>` -> calls `echo`
+/// Deterministic offline provider for local verification and zero-key scaffolding.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct LocalRuleProvider;
 
@@ -138,24 +193,30 @@ impl Provider for LocalRuleProvider {
             || user_task.eq_ignore_ascii_case("inspect workspace")
         {
             return Ok(AgentAction::CallTool {
+                call_id: None,
                 name: "workspace_info".to_string(),
                 input: ToolInput::default(),
+                thought_signature: None,
             });
         }
 
         if let Some(path) = strip_prefix_ignore_ascii_case(user_task, "/read ") {
             let trimmed = path.trim();
             return Ok(AgentAction::CallTool {
+                call_id: None,
                 name: "read_file".to_string(),
                 input: ToolInput::from_raw(trimmed).with_arg("path", trimmed),
+                thought_signature: None,
             });
         }
 
         if let Some(text) = strip_prefix_ignore_ascii_case(user_task, "/echo ") {
             let trimmed = text.trim();
             return Ok(AgentAction::CallTool {
+                call_id: None,
                 name: "echo".to_string(),
                 input: ToolInput::from_raw(trimmed).with_arg("text", trimmed),
+                thought_signature: None,
             });
         }
 
@@ -206,8 +267,10 @@ mod tests {
         assert_eq!(
             action,
             AgentAction::CallTool {
+                call_id: None,
                 name: "read_file".to_string(),
                 input: ToolInput::from_raw("Cargo.toml").with_arg("path", "Cargo.toml"),
+                thought_signature: None,
             }
         );
     }
@@ -233,8 +296,10 @@ mod tests {
         assert_eq!(
             action,
             AgentAction::CallTool {
+                call_id: None,
                 name: "echo".to_string(),
                 input: ToolInput::from_raw("second").with_arg("text", "second"),
+                thought_signature: None,
             }
         );
     }

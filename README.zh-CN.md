@@ -3,10 +3,10 @@
 [English](./README.md) | **简体中文**
 
 [![Rust Edition](https://img.shields.io/badge/Rust-2024%20Edition-orange.svg)](https://www.rust-lang.org/)
-[![UI](https://img.shields.io/badge/Interface-Desktop%20GUI%20%2B%20CLI-0f766e.svg)](./Cargo.toml)
+[![Interface](https://img.shields.io/badge/Interface-Desktop%20GUI%20%2B%20CLI%20%2B%20HTTP%20API-0f766e.svg)](./Cargo.toml)
 [![License](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](./LICENSE)
 
-**基于 Rust 编写的工作型 Agent 桌面客户端与命令行工具，用于任务规划、安全工作区巡检与可扩展工具执行。**
+**基于 Rust 编写的工作型 Agent 桌面客户端、终端 CLI 与本地 HTTP API 服务，原生支持 OpenAI 兼容、Gemini 与 Anthropic 三种大模型协议。**
 
 ---
 
@@ -14,19 +14,21 @@
 
 `leuild-Builder` 基于同一套 Rust 核心库同时提供两个原生可执行程序：
 
-- **`leuild-builder`**：原生桌面图形工作台（基于 `eframe` / `egui` 与 OpenGL `glow` 后端，内置系统字体中文回退并支持中英双界面一键切换），Windows Release 版双击直接打开窗体，无背景黑框。
-- **`leuild-builder-cli`**：适合脚本与终端调用的命令行工具，支持 `run`、`tools`、`doctor`、`version` 与 `help`。
+- **`leuild-builder`**：原生桌面图形工作台（基于 `eframe` / `egui` 与 OpenGL `glow` 后端，内置系统字体中文回退与中英双界面一键切换），侧栏直接支持多协议大模型配置与本地 HTTP API 服务启停。
+- **`leuild-builder-cli`**：适合脚本与终端调用的命令行工具，支持 `run`、`serve`、`tools`、`doctor`、`version` 与 `help`。
 
 ```mermaid
 flowchart LR
     GUI["桌面 GUI (src/main.rs + src/gui.rs)"] --> Agent["Agent 执行循环 (src/agent.rs)"]
     CLI["终端 CLI (src/bin/leuild-builder-cli.rs + src/cli.rs)"] --> Agent
+    Server["本地 HTTP API 服务 (src/server.rs)"] --> Agent
     Config["AgentConfig (src/config.rs)"] --> Agent
-    Agent --> Provider["Provider Trait (src/provider.rs)"]
+    Agent --> LLM["DynamicProvider (src/llm.rs + src/provider.rs)"]
+    LLM --> Local["本地规则（离线）"]
+    LLM --> OpenAI["OpenAI 兼容 (/v1/chat/completions)"]
+    LLM --> Gemini["Gemini 原生 (:generateContent)"]
+    LLM --> Anthropic["Anthropic 原生 (/v1/messages)"]
     Agent --> Registry["ToolRegistry (src/tools.rs)"]
-    Registry --> WorkspaceInfo["workspace_info"]
-    Registry --> ReadFile["read_file (工作区路径隔离)"]
-    Registry --> Echo["echo"]
 ```
 
 ## 快速开始
@@ -44,8 +46,8 @@ flowchart LR
 # 通过 run.ps1 启动桌面窗口
 .\run.ps1 run
 
-# 指定初始工作区、步数上限、界面语言或步骤轨迹开关启动
-.\run.ps1 run --workspace . --max-steps 12 --lang zh --verbose
+# 指定初始工作区、模型协议、模型名、界面语言或步骤轨迹开关启动
+.\run.ps1 run --workspace . --provider openai --model gpt-4o-mini --lang zh --verbose
 
 # 编译 Release 优化版双可执行文件（target\release\leuild-builder.exe 与 leuild-builder-cli.exe）
 .\run.ps1 build --release
@@ -58,29 +60,55 @@ flowchart LR
 - `F5`：执行 `doctor` 工作区与配置体检
 - `Ctrl+L`：清空当前执行记录
 
-### 通过 `run.ps1` 运行终端 CLI（Windows PowerShell）
+### 接入远程大模型 API（客户端）
+
+可在桌面端左侧 **模型接口** 直接切换并填写，也可通过 CLI 或环境变量配置。API 密钥仅存内存/环境变量，绝不落盘，并在日志与 HTTP 响应中严格脱敏。
 
 ```powershell
-# 严格告警检查、构建与全量测试
-.\run.ps1 check
-.\run.ps1 build
-.\run.ps1 test
+# 1. OpenAI 兼容协议（支持 OpenAI / DeepSeek / 通义千问 / 本地 Ollama / 各类中转站）
+$env:LEUILD_PROVIDER     = 'openai'
+$env:LEUILD_API_BASE_URL = 'https://api.openai.com/v1' # 连本机 Ollama 可填 http://127.0.0.1:11434/v1（免密钥）
+$env:LEUILD_API_KEY      = '<你的-api-key>'            # 也可直接用 OPENAI_API_KEY
+.\run.ps1 cli run --verbose "Inspect the workspace and read Cargo.toml"
 
-# 校验运行配置与当前工作区目录
-.\run.ps1 cli doctor
+# 2. Gemini 原生协议（通过 x-goog-api-key 请求头鉴权，密钥不进 URL）
+$env:LEUILD_PROVIDER = 'gemini'
+$env:GEMINI_API_KEY  = '<你的-gemini-key>'
+.\run.ps1 cli run --model gemini-2.5-flash --verbose "Inspect the workspace"
 
-# 查看内置工具列表
-.\run.ps1 cli tools
-
-# 运行示例任务并输出步骤轨迹
-.\run.ps1 cli run --verbose "/workspace"
-.\run.ps1 cli run --verbose "/read Cargo.toml"
+# 3. Anthropic 原生协议（通过 x-api-key 与 anthropic-version 请求头鉴权）
+$env:LEUILD_PROVIDER   = 'anthropic'
+$env:ANTHROPIC_API_KEY = '<你的-anthropic-key>'
+.\run.ps1 cli run --model claude-sonnet-4-5 --verbose "Inspect the workspace"
 ```
 
-> 若 Windows 脚本执行策略受限，可使用以下命令调用：
-> `powershell -NoProfile -ExecutionPolicy Bypass -File .\run.ps1 test`
->
-> 在 Windows PowerShell 5.1 中，如需通过 `run.ps1` 向程序原样传递 `--` 分隔符，请使用单引号包裹 `'--'`（例如 `.\run.ps1 cli run --verbose '--' -literal-task`），避免 PowerShell 提前吞掉未加引号的 `--`。
+### 启动本地 HTTP API 服务端
+
+可在桌面端左侧 **本地服务接口** 一键启停，或通过 CLI 启动：
+
+```powershell
+# 默认仅监听本机回环 127.0.0.1:8787（可选配置 Bearer 鉴权令牌）
+$env:LEUILD_SERVER_TOKEN = '<可选鉴权令牌>'
+.\run.ps1 cli serve --port 8787 --workspace .
+```
+
+提供的 HTTP 路由：
+
+| 路由 | 鉴权 | 用途 |
+|---|---|---|
+| `GET /health` | 公开 | 存活探测、当前协议/模型、工作区健康状态与工具数量 |
+| `GET /tools` | 可选 Bearer | 列出已注册工具及 JSON Schema |
+| `GET /v1/config` | 可选 Bearer | 返回脱敏后的当前运行配置（绝不返回 `api_key` 与 `auth_token`） |
+| `POST /run` | 可选 Bearer | 提交任务执行：`{"task": "/workspace", "max_steps": 8}` |
+
+```powershell
+# PowerShell 调用示例
+Invoke-RestMethod http://127.0.0.1:8787/health
+Invoke-RestMethod http://127.0.0.1:8787/run -Method Post `
+  -Headers @{ Authorization = "Bearer <可选鉴权令牌>" } `
+  -ContentType "application/json" `
+  -Body '{"task": "/workspace"}'
+```
 
 ### 直接使用 Cargo 运行（跨平台）
 
@@ -88,11 +116,16 @@ flowchart LR
 cargo test
 cargo run --bin leuild-builder
 cargo run --bin leuild-builder-cli -- doctor
-cargo run --bin leuild-builder-cli -- run --workspace . --max-steps 4 --verbose -- /read Cargo.toml
+cargo run --bin leuild-builder-cli -- serve --port 8787
 
-# 无头零依赖纯终端 CLI 构建（跳过 GUI / eframe 依赖）
+# 无头 CLI + HTTP API 构建（跳过 GUI / eframe 依赖）
 cargo build --no-default-features --bin leuild-builder-cli
 ```
+
+> 若 Windows 脚本执行策略受限，可使用以下命令调用 `run.ps1`：
+> `powershell -NoProfile -ExecutionPolicy Bypass -File .\run.ps1 test`
+>
+> 在 Windows PowerShell 5.1 中，如需通过 `run.ps1` 原样传递 `--` 分隔符，请用单引号包裹 `'--'`（例如 `.\run.ps1 cli run --verbose '--' -literal-task`）。
 
 ## 模块总览
 
@@ -100,30 +133,16 @@ cargo build --no-default-features --bin leuild-builder-cli
 |---|---|---|
 | 库入口 | `src/lib.rs` | 公开库模块与核心类型重导出 |
 | 桌面入口 | `src/main.rs` | 原生桌面软件入口（`leuild-builder`，Release 版启用 Windows GUI 子系统） |
-| 桌面界面 | `src/gui.rs` | `GuiState` 状态控制、后台执行线程与 `eframe`/`egui` 图形工作台 |
-| CLI 入口 | `src/bin/leuild-builder-cli.rs` | 终端命令行程序入口（`leuild-builder-cli`） |
-| CLI 核心 | `src/cli.rs` | 子命令解析（`run`、`tools`、`doctor`、`version`、`help`）与输出分发 |
+| 桌面界面 | `src/gui.rs` | 中英双语 `GuiState`、后台执行线程、多协议配置与本地服务控制面板 |
+| CLI 入口 | `src/bin/leuild-builder-cli.rs` | 终端 CLI 与 API 服务入口（`leuild-builder-cli`） |
+| CLI 核心 | `src/cli.rs` | 子命令解析（`run`、`serve`、`tools`、`doctor`、`version`、`help`） |
+| 模型客户端 | `src/llm.rs` | OpenAI 兼容 / Gemini 原生 / Anthropic 原生 HTTP 客户端（`ureq` + `rustls/ring`） |
+| 本地服务端 | `src/server.rs` | 回环 HTTP/1.1 JSON 服务端（`TcpListener`），支持 Bearer 鉴权与 `Drop` 自动释放端口 |
 | Agent 核心 | `src/agent.rs` | 有界 `思考 -> 执行 -> 观察` 循环及 `StepRecord` / `RunReport` 记录 |
-| 决策提供方 | `src/provider.rs` | `Provider` trait、消息结构及离线 `LocalRuleProvider` |
-| 工具系统 | `src/tools.rs` | `Tool` trait、有序 `ToolRegistry` 及内置只读安全工具 |
-| 配置管理 | `src/config.rs` | 从 `LEUILD_*` 环境变量加载 `AgentConfig` 并校验约束 |
+| 提供方基类 | `src/provider.rs` | `Provider` trait、结构化工具调用消息与离线 `LocalRuleProvider` |
+| 工具系统 | `src/tools.rs` | `Tool` trait、JSON Schema 描述、有序 `ToolRegistry` 与内置只读安全工具 |
+| 配置管理 | `src/config.rs` | `ApiProtocol`、脱敏 `AgentConfig` 与 `LEUILD_*` 环境变量解析 |
 | 错误定义 | `src/error.rs` | 统一 `AgentError` 枚举与全局 `Result<T>` 别名 |
-
-## 内置示例指令（`LocalRuleProvider`）
-
-内置的 `LocalRuleProvider` 在桌面 GUI 与 CLI 中均可完全离线运行，方便在接入真实大模型 API 前验证完整的工具调用闭环：
-
-- `/workspace`（别名：`workspace`、`inspect workspace`）：调用 `workspace_info` 列出工作区顶层条目
-- `/read <相对路径>`：调用 `read_file` 读取工作区内的 UTF-8 文本文件（严格限制在 `workspace_root` 内，上限 64 KiB）
-- `/echo <文本>`：调用 `echo` 验证工具路由与返回链路
-- 其他任意文本：输出任务摘要及当前已注册工具列表
-
-## CLI 参数（`leuild-builder-cli run`）
-
-- `--workspace <PATH>`：为本次运行覆盖 `workspace_root`
-- `--max-steps <N>`：为本次运行覆盖最大执行步数（`1..=128`）
-- `-v`、`--verbose`：在最终结果前打印每一步执行轨迹
-- `--`：将其后所有参数原样作为任务提示词处理
 
 ## 仓库结构
 
@@ -145,8 +164,10 @@ leuild-Builder/
 │   ├── error.rs
 │   ├── gui.rs
 │   ├── lib.rs
+│   ├── llm.rs
 │   ├── main.rs
 │   ├── provider.rs
+│   ├── server.rs
 │   └── tools.rs
 └── tests/
     └── agent_integration.rs
@@ -162,17 +183,18 @@ leuild-Builder/
 | `LEUILD_AGENT_NAME` | `leuild-builder` | 写入系统提示词的 Agent 名称 |
 | `LEUILD_WORKSPACE` | 当前工作目录 | 内置工具强制隔离的工作区根目录 |
 | `LEUILD_MAX_STEPS` | `8` | 单次任务最大步数预算（`1..=128`） |
-| `LEUILD_MODEL` | `local-rule-v1` | 透传给 `ProviderRequest` 的模型标识 |
+| `LEUILD_PROVIDER` | `local-rule` | 当前模型协议（`local-rule` / `openai` / `gemini` / `anthropic`） |
+| `LEUILD_API_BASE_URL` | 协议默认地址 | 自定义接口基址（`http://` 或 `https://`） |
+| `LEUILD_API_KEY` | 按协议回退 | 模型 API 密钥（自动回退 `OPENAI_API_KEY` / `GEMINI_API_KEY` / `ANTHROPIC_API_KEY`） |
+| `LEUILD_MODEL` | 协议默认模型 | 模型标识（`local-rule-v1`、`gpt-4o-mini`、`gemini-2.5-flash`、`claude-sonnet-4-5`） |
+| `LEUILD_TIMEOUT_SECS` | `60` | 远程 API 请求超时秒数（`1..=600`） |
+| `LEUILD_MAX_TOKENS` | `2048` | 单次模型最大输出 token 数（`1..=65536`） |
 | `LEUILD_VERBOSE` | `false`（GUI 默认 `true`） | 是否打印步骤轨迹（`true`/`false`/`1`/`0`/`yes`/`no`/`on`/`off`） |
 | `LEUILD_LANG` | `en` | 桌面界面初始语言（`en` / `zh`） |
+| `LEUILD_SERVER_BIND` | `127.0.0.1:8787` | 本地 HTTP API 服务绑定地址 |
+| `LEUILD_SERVER_TOKEN` | 未设置 | 可选 Bearer 鉴权令牌（保护 `/tools`、`/v1/config`、`/run`） |
 
 </details>
-
-## 二次开发与扩展
-
-1. **接入真实 LLM 后端**：为目标模型客户端实现 `leuild_builder::Provider` trait，并在构造 `Agent::new(config, your_provider, tools)` 时传入。
-2. **注册自定义工具**：实现 `leuild_builder::Tool` trait，并通过 `registry.register(MyTool)` 挂载到注册表。
-3. **保持安全边界**：在新增文件写入或命令执行类工具前，请沿用 `leuild_builder::tools::ReadFileTool` 的词法预检 + 规范路径边界约束模式。
 
 ## 验证与清理
 
