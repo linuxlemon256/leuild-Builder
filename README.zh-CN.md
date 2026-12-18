@@ -3,20 +3,24 @@
 [English](./README.md) | **简体中文**
 
 [![Rust Edition](https://img.shields.io/badge/Rust-2024%20Edition-orange.svg)](https://www.rust-lang.org/)
-[![Dependencies](https://img.shields.io/badge/Dependencies-0%20external%20crates-brightgreen.svg)](./Cargo.toml)
+[![UI](https://img.shields.io/badge/Interface-Desktop%20GUI%20%2B%20CLI-0f766e.svg)](./Cargo.toml)
 [![License](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](./LICENSE)
 
-**零外部依赖的 Rust 工作型 Agent 骨架，用于任务规划、安全工作区巡检与可扩展工具执行。**
+**基于 Rust 编写的工作型 Agent 桌面客户端与命令行工具，用于任务规划、安全工作区巡检与可扩展工具执行。**
 
 ---
 
 ## 概览
 
-`leuild-Builder` 为工作型 Agent（`leuild-builder`）提供了一套结构清晰、可离线编译的 Rust 起始架构。项目将执行循环、决策提供方接口、工具注册表、配置加载与命令行交互拆分为独立模块，开箱无需任何第三方 crate 依赖。
+`leuild-Builder` 基于同一套 Rust 核心库同时提供两个原生可执行程序：
+
+- **`leuild-builder`**：原生桌面图形工作台（基于 `eframe` / `egui` 与 OpenGL `glow` 后端，内置系统字体中文回退），Windows Release 版双击直接打开窗体，无背景黑框。
+- **`leuild-builder-cli`**：适合脚本与终端调用的命令行工具，支持 `run`、`tools`、`doctor`、`version` 与 `help`。
 
 ```mermaid
 flowchart LR
-    CLI["CLI (src/cli.rs)"] --> Agent["Agent 执行循环 (src/agent.rs)"]
+    GUI["桌面 GUI (src/main.rs + src/gui.rs)"] --> Agent["Agent 执行循环 (src/agent.rs)"]
+    CLI["终端 CLI (src/bin/leuild-builder-cli.rs + src/cli.rs)"] --> Agent
     Config["AgentConfig (src/config.rs)"] --> Agent
     Agent --> Provider["Provider Trait (src/provider.rs)"]
     Agent --> Registry["ToolRegistry (src/tools.rs)"]
@@ -29,10 +33,30 @@ flowchart LR
 
 ### 环境要求
 
-- **Rust 工具链**：`rustc` 与 `cargo` 1.85+（Rust 2024 Edition）
-- **系统链接器**：Windows 需 MSVC Build Tools，Linux/macOS 需标准 C 工具链
+- **Rust 工具链**：`rustc` 与 `cargo` 1.95+（Rust 2024 Edition）
+- **系统链接器与图形环境**：Windows 需 MSVC Build Tools 与 OpenGL；macOS 需 Xcode Command Line Tools；Linux 需标准 C 工具链与 X11/Wayland 开发库
 
-### 通过 `run.ps1` 运行（Windows PowerShell）
+### 启动桌面图形窗口
+
+解压 Release 软件包后直接双击 `leuild-builder.exe`（或运行 `target\release\leuild-builder.exe`），也可从源码启动：
+
+```powershell
+# 通过 run.ps1 启动桌面窗口
+.\run.ps1 run
+
+# 指定初始工作区、步数上限或步骤轨迹开关启动
+.\run.ps1 run --workspace . --max-steps 12 --verbose
+
+# 编译 Release 优化版双可执行文件（target\release\leuild-builder.exe 与 leuild-builder-cli.exe）
+.\run.ps1 build --release
+```
+
+桌面工作台快捷键：
+- `Enter`：提交当前任务提示词
+- `F5`：执行 `doctor` 工作区与配置体检
+- `Ctrl+L`：清空当前执行记录
+
+### 通过 `run.ps1` 运行终端 CLI（Windows PowerShell）
 
 ```powershell
 # 严格告警检查、构建与全量测试
@@ -41,29 +65,31 @@ flowchart LR
 .\run.ps1 test
 
 # 校验运行配置与当前工作区目录
-.\run.ps1 run doctor
+.\run.ps1 cli doctor
 
 # 查看内置工具列表
-.\run.ps1 run tools
+.\run.ps1 cli tools
 
 # 运行示例任务并输出步骤轨迹
-.\run.ps1 run run --verbose "/workspace"
-.\run.ps1 run run --verbose "/read Cargo.toml"
+.\run.ps1 cli run --verbose "/workspace"
+.\run.ps1 cli run --verbose "/read Cargo.toml"
 ```
 
 > 若 Windows 脚本执行策略受限，可使用以下命令调用：
 > `powershell -NoProfile -ExecutionPolicy Bypass -File .\run.ps1 test`
 >
-> 在 Windows PowerShell 5.1 中，如需通过 `run.ps1` 向程序原样传递 `--` 分隔符，请使用单引号包裹 `'--'`（例如 `.\run.ps1 run run --verbose '--' -literal-task`），避免 PowerShell 提前吞掉未加引号的 `--`。
+> 在 Windows PowerShell 5.1 中，如需通过 `run.ps1` 向程序原样传递 `--` 分隔符，请使用单引号包裹 `'--'`（例如 `.\run.ps1 cli run --verbose '--' -literal-task`），避免 PowerShell 提前吞掉未加引号的 `--`。
 
 ### 直接使用 Cargo 运行（跨平台）
 
 ```bash
 cargo test
-cargo run -- doctor
-cargo run -- tools
-cargo run -- run --verbose "/workspace"
-cargo run -- run --workspace . --max-steps 4 --verbose -- /read Cargo.toml
+cargo run --bin leuild-builder
+cargo run --bin leuild-builder-cli -- doctor
+cargo run --bin leuild-builder-cli -- run --workspace . --max-steps 4 --verbose -- /read Cargo.toml
+
+# 无头零依赖纯终端 CLI 构建（跳过 GUI / eframe 依赖）
+cargo build --no-default-features --bin leuild-builder-cli
 ```
 
 ## 模块总览
@@ -71,8 +97,10 @@ cargo run -- run --workspace . --max-steps 4 --verbose -- /read Cargo.toml
 | 模块 | 路径 | 职责 |
 |---|---|---|
 | 库入口 | `src/lib.rs` | 公开库模块与核心类型重导出 |
-| 程序入口 | `src/main.rs` | 进程入口、按需环境变量加载与退出码映射 |
-| 命令行 | `src/cli.rs` | 子命令解析（`run`、`tools`、`doctor`、`version`、`help`）与输出分发 |
+| 桌面入口 | `src/main.rs` | 原生桌面软件入口（`leuild-builder`，Release 版启用 Windows GUI 子系统） |
+| 桌面界面 | `src/gui.rs` | `GuiState` 状态控制、后台执行线程与 `eframe`/`egui` 图形工作台 |
+| CLI 入口 | `src/bin/leuild-builder-cli.rs` | 终端命令行程序入口（`leuild-builder-cli`） |
+| CLI 核心 | `src/cli.rs` | 子命令解析（`run`、`tools`、`doctor`、`version`、`help`）与输出分发 |
 | Agent 核心 | `src/agent.rs` | 有界 `思考 -> 执行 -> 观察` 循环及 `StepRecord` / `RunReport` 记录 |
 | 决策提供方 | `src/provider.rs` | `Provider` trait、消息结构及离线 `LocalRuleProvider` |
 | 工具系统 | `src/tools.rs` | `Tool` trait、有序 `ToolRegistry` 及内置只读安全工具 |
@@ -81,14 +109,14 @@ cargo run -- run --workspace . --max-steps 4 --verbose -- /read Cargo.toml
 
 ## 内置示例指令（`LocalRuleProvider`）
 
-内置的 `LocalRuleProvider` 可完全离线运行，方便在接入真实大模型 API 前验证完整的工具调用闭环：
+内置的 `LocalRuleProvider` 在桌面 GUI 与 CLI 中均可完全离线运行，方便在接入真实大模型 API 前验证完整的工具调用闭环：
 
 - `/workspace`（别名：`workspace`、`inspect workspace`）：调用 `workspace_info` 列出工作区顶层条目
 - `/read <相对路径>`：调用 `read_file` 读取工作区内的 UTF-8 文本文件（严格限制在 `workspace_root` 内，上限 64 KiB）
 - `/echo <文本>`：调用 `echo` 验证工具路由与返回链路
 - 其他任意文本：输出任务摘要及当前已注册工具列表
 
-## CLI 参数（`run`）
+## CLI 参数（`leuild-builder-cli run`）
 
 - `--workspace <PATH>`：为本次运行覆盖 `workspace_root`
 - `--max-steps <N>`：为本次运行覆盖最大执行步数（`1..=128`）
@@ -108,9 +136,12 @@ leuild-Builder/
 ├── run.ps1
 ├── src/
 │   ├── agent.rs
+│   ├── bin/
+│   │   └── leuild-builder-cli.rs
 │   ├── cli.rs
 │   ├── config.rs
 │   ├── error.rs
+│   ├── gui.rs
 │   ├── lib.rs
 │   ├── main.rs
 │   ├── provider.rs
@@ -130,7 +161,7 @@ leuild-Builder/
 | `LEUILD_WORKSPACE` | 当前工作目录 | 内置工具强制隔离的工作区根目录 |
 | `LEUILD_MAX_STEPS` | `8` | 单次任务最大步数预算（`1..=128`） |
 | `LEUILD_MODEL` | `local-rule-v1` | 透传给 `ProviderRequest` 的模型标识 |
-| `LEUILD_VERBOSE` | `false` | 是否打印步骤轨迹（`true`/`false`/`1`/`0`/`yes`/`no`/`on`/`off`） |
+| `LEUILD_VERBOSE` | `false`（GUI 默认 `true`） | 是否打印步骤轨迹（`true`/`false`/`1`/`0`/`yes`/`no`/`on`/`off`） |
 
 </details>
 

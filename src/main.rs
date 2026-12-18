@@ -1,26 +1,230 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 use std::env;
-use std::io;
+use std::path::PathBuf;
 use std::process::ExitCode;
 
-use leuild_builder::{AgentConfig, cli};
+use leuild_builder::config::{DEFAULT_AGENT_NAME, DEFAULT_MAX_STEPS, DEFAULT_MODEL, MAX_ALLOWED_STEPS};
+use leuild_builder::{AgentConfig, gui};
 
 fn main() -> ExitCode {
-    let mut stdout = io::stdout().lock();
-    match run(&mut stdout) {
+    let (config, startup_notice) = load_gui_config_with(env::args().skip(1), |key| match env::var(key) {
+        Ok(value) => Ok(Some(value)),
+        Err(env::VarError::NotPresent) => Ok(None),
+        Err(env::VarError::NotUnicode(_)) => Err(format!("{key} contains invalid UTF-8")),
+    });
+    match gui::launch(config, startup_notice) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            eprintln!("error: {err}");
+            eprintln!("failed to launch desktop window: {err}");
             ExitCode::FAILURE
         }
     }
 }
 
-fn run(out: &mut dyn io::Write) -> leuild_builder::Result<()> {
-    let command = cli::parse_args(env::args())?;
-    let config = if command.requires_config() {
-        AgentConfig::from_env_unvalidated()?
-    } else {
-        AgentConfig::default()
+fn load_gui_config_with<I, F>(args: I, lookup: F) -> (AgentConfig, Option<String>)
+where
+    I: IntoIterator<Item = String>,
+    F: Fn(&str) -> std::result::Result<Option<String>, String>,
+{
+    let mut config = AgentConfig {
+        verbose: true,
+        ..AgentConfig::default()
     };
-    cli::dispatch(command, config, out)
+    let mut warnings = Vec::new();
+
+    match lookup("LEUILD_AGENT_NAME") {
+        Ok(Some(raw)) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                warnings.push("LEUILD_AGENT_NAME was empty; using default.".to_string());
+            } else {
+                config.agent_name = trimmed.to_string();
+            }
+        }
+        Ok(None) => {}
+        Err(msg) => warnings.push(msg),
+    }
+
+    match lookup("LEUILD_WORKSPACE") {
+        Ok(Some(raw)) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                warnings.push("LEUILD_WORKSPACE was empty; using current directory.".to_string());
+            } else {
+                config.workspace_root = PathBuf::from(trimmed);
+            }
+        }
+        Ok(None) => {}
+        Err(msg) => warnings.push(msg),
+    }
+
+    match lookup("LEUILD_MAX_STEPS") {
+        Ok(Some(raw)) => match raw.trim().parse::<usize>() {
+            Ok(n) if (1..=MAX_ALLOWED_STEPS).contains(&n) => config.max_steps = n,
+            _ => warnings.push(format!(
+                "LEUILD_MAX_STEPS='{raw}' is invalid (expected 1..={MAX_ALLOWED_STEPS}); using {DEFAULT_MAX_STEPS}."
+            )),
+        },
+        Ok(None) => {}
+        Err(msg) => warnings.push(msg),
+    }
+
+    match lookup("LEUILD_MODEL") {
+        Ok(Some(raw)) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                warnings.push("LEUILD_MODEL was empty; using default.".to_string());
+            } else {
+                config.model = trimmed.to_string();
+            }
+        }
+        Ok(None) => {}
+        Err(msg) => warnings.push(msg),
+    }
+
+    match lookup("LEUILD_VERBOSE") {
+        Ok(Some(raw)) => match raw.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => config.verbose = true,
+            "0" | "false" | "no" | "off" => config.verbose = false,
+            other => warnings.push(format!(
+                "LEUILD_VERBOSE='{other}' is invalid; keeping step trace enabled."
+            )),
+        },
+        Ok(None) => {}
+        Err(msg) => warnings.push(msg),
+    }
+
+    let items: Vec<String> = args.into_iter().collect();
+    let mut idx = 0;
+    while idx < items.len() {
+        match items[idx].as_str() {
+            "--workspace" => match items.get(idx + 1) {
+                Some(value) if !value.trim().is_empty() => {
+                    config.workspace_root = PathBuf::from(value.trim());
+                    idx += 2;
+                    continue;
+                }
+                Some(_) => {
+                    warnings.push("--workspace value was empty; ignored.".to_string());
+                    idx += 2;
+                    continue;
+                }
+                None => {
+                    warnings.push("--workspace requires a directory path.".to_string());
+                }
+            },
+            "--max-steps" => match items.get(idx + 1) {
+                Some(raw) => {
+                    match raw.trim().parse::<usize>() {
+                        Ok(n) if (1..=MAX_ALLOWED_STEPS).contains(&n) => config.max_steps = n,
+                        _ => warnings.push(format!(
+                            "--max-steps '{raw}' is invalid (expected 1..={MAX_ALLOWED_STEPS}); ignored."
+                        )),
+                    }
+                    idx += 2;
+                    continue;
+                }
+                None => {
+                    warnings.push("--max-steps requires a positive integer.".to_string());
+                }
+            },
+            "-v" | "--verbose" => {
+                config.verbose = true;
+            }
+            legacy @ ("run" | "doctor" | "tools" | "version" | "help" | "-h" | "--help") => {
+                warnings.push(format!(
+                    "'{legacy}' is a terminal subcommand; use `leuild-builder-cli {legacy}` for CLI output."
+                ));
+            }
+            unknown => {
+                warnings.push(format!("Ignored unrecognized GUI argument '{unknown}'."));
+            }
+        }
+        idx += 1;
+    }
+
+    // Per-field defensive guard so GUI always launches with valid editable values.
+    if config.agent_name.trim().is_empty() {
+        config.agent_name = DEFAULT_AGENT_NAME.to_string();
+    }
+    if config.model.trim().is_empty() {
+        config.model = DEFAULT_MODEL.to_string();
+    }
+    if config.workspace_root.as_os_str().is_empty()
+        || config.workspace_root.to_string_lossy().trim().is_empty()
+    {
+        config.workspace_root = AgentConfig::default().workspace_root;
+    }
+    if !(1..=MAX_ALLOWED_STEPS).contains(&config.max_steps) {
+        config.max_steps = DEFAULT_MAX_STEPS;
+    }
+
+    let notice = if warnings.is_empty() {
+        None
+    } else {
+        Some(warnings.join(" "))
+    };
+    (config, notice)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn preserves_valid_workspace_when_other_env_or_flag_is_invalid() {
+        let mut vars = BTreeMap::new();
+        vars.insert("LEUILD_MAX_STEPS", "0");
+        vars.insert("LEUILD_MODEL", "custom-local");
+
+        let (cfg, notice) = load_gui_config_with(
+            vec!["--workspace".to_string(), "my-repo".to_string()],
+            |k| Ok(vars.get(k).map(|v| (*v).to_string())),
+        );
+
+        assert_eq!(cfg.workspace_root, PathBuf::from("my-repo"));
+        assert_eq!(cfg.model, "custom-local");
+        assert_eq!(cfg.max_steps, DEFAULT_MAX_STEPS);
+        assert!(cfg.verbose);
+        assert!(notice.as_deref().is_some_and(|n| n.contains("LEUILD_MAX_STEPS")));
+    }
+
+    #[test]
+    fn reports_unknown_flags_and_legacy_cli_subcommands() {
+        let (_cfg, notice) = load_gui_config_with(
+            vec!["doctor".to_string(), "--bogus".to_string()],
+            |_| Ok(None),
+        );
+        let msg = notice.expect("should report startup notice");
+        assert!(msg.contains("leuild-builder-cli doctor"));
+        assert!(msg.contains("--bogus"));
+    }
+
+    #[test]
+    fn respects_explicit_false_verbose_env_and_cli_override() {
+        let (cfg_false, notice_false) = load_gui_config_with(Vec::new(), |k| {
+            Ok(if k == "LEUILD_VERBOSE" {
+                Some("false".to_string())
+            } else {
+                None
+            })
+        });
+        assert!(!cfg_false.verbose);
+        assert!(notice_false.is_none());
+
+        let (cfg_override, _) = load_gui_config_with(
+            vec!["--verbose".to_string(), "--max-steps".to_string(), "12".to_string()],
+            |k| {
+                Ok(if k == "LEUILD_VERBOSE" {
+                    Some("false".to_string())
+                } else {
+                    None
+                })
+            },
+        );
+        assert!(cfg_override.verbose);
+        assert_eq!(cfg_override.max_steps, 12);
+    }
 }

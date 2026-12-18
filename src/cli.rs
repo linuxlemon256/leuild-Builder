@@ -77,7 +77,7 @@ where
         }
         "run" => parse_run_args(&items[2..]),
         other => Err(AgentError::InvalidInput(format!(
-            "unknown subcommand '{other}'. Run `leuild-builder help` for usage."
+            "unknown subcommand '{other}'. Run `leuild-builder-cli help` for usage."
         ))),
     }
 }
@@ -262,10 +262,10 @@ pub fn dispatch(command: Command, mut config: AgentConfig, out: &mut dyn Write) 
 
 pub fn usage_text() -> &'static str {
     "\
-leuild-builder - a zero-dependency Rust working-agent skeleton
+leuild-builder-cli - terminal CLI for the leuild-Builder Rust working agent
 
 USAGE:
-  leuild-builder <COMMAND> [OPTIONS]
+  leuild-builder-cli <COMMAND> [OPTIONS]
 
 COMMANDS:
   run [OPTIONS] <TASK>   Run the agent loop on a task prompt

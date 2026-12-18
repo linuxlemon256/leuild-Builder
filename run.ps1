@@ -7,22 +7,25 @@ leuild-Builder project entry point (run.ps1)
 
 Usage:
   .\run.ps1 check                 Run cargo check --all-targets with -D warnings
-  .\run.ps1 build                 Build debug binary
+  .\run.ps1 build                 Build debug binaries (GUI + CLI)
   .\run.ps1 test                  Run unit and integration tests
   .\run.ps1 lint                  Run cargo clippy (requires clippy component)
   .\run.ps1 fmt                   Check formatting (requires rustfmt component)
-  .\run.ps1 run [args...]         Run leuild-builder via cargo run (preserves caller cwd)
+  .\run.ps1 run [args...]         Launch the desktop GUI (leuild-builder)
+  .\run.ps1 cli [args...]         Run the terminal CLI (leuild-builder-cli)
   .\run.ps1 help                  Show this help
 
 Examples:
   .\run.ps1 check
-  .\run.ps1 build
+  .\run.ps1 build --release
   .\run.ps1 test
-  .\run.ps1 run doctor
-  .\run.ps1 run tools
-  .\run.ps1 run run --verbose "/workspace"
-  .\run.ps1 run run --verbose "/read Cargo.toml"
-  .\run.ps1 run run --verbose '--' -literal-task
+  .\run.ps1 run
+  .\run.ps1 run --workspace .
+  .\run.ps1 cli doctor
+  .\run.ps1 cli tools
+  .\run.ps1 cli run --verbose "/workspace"
+  .\run.ps1 cli run --verbose "/read Cargo.toml"
+  .\run.ps1 cli run --verbose '--' -literal-task
 
 Notes:
   - In Windows PowerShell 5.1, quote '--' as '--' when forwarding a literal
@@ -55,7 +58,7 @@ function Resolve-CargoPath {
         }
     }
 
-    throw "cargo was not found on PATH or in CARGO_HOME / USERPROFILE\.cargo\bin. Install Rust (1.85+) or set CARGO_HOME and RUSTUP_HOME in the current shell."
+    throw "cargo was not found on PATH or in CARGO_HOME / USERPROFILE\.cargo\bin. Install Rust (1.95+) or set CARGO_HOME and RUSTUP_HOME in the current shell."
 }
 
 [string[]]$rawArgs = @($args)
@@ -70,7 +73,7 @@ if ($action -in @("help", "-h", "--help")) {
     exit 0
 }
 
-$validActions = @("build", "check", "test", "lint", "fmt", "run")
+$validActions = @("build", "check", "test", "lint", "fmt", "run", "cli")
 if ($validActions -notcontains $action) {
     [Console]::Error.WriteLine("Unknown action '$action'. Valid actions: $($validActions -join ', '), help.")
     exit 2
@@ -119,7 +122,17 @@ try {
                     $forwardArgs = [string[]]@()
                 }
             }
-            & $cargoExe run --manifest-path $manifestPath -- @forwardArgs
+            & $cargoExe run --manifest-path $manifestPath --bin leuild-builder -- @forwardArgs
+        }
+        "cli" {
+            if ($forwardArgs.Length -gt 0 -and $forwardArgs[0] -eq "--") {
+                if ($forwardArgs.Length -gt 1) {
+                    $forwardArgs = [string[]]@($forwardArgs[1..($forwardArgs.Length - 1)])
+                } else {
+                    $forwardArgs = [string[]]@()
+                }
+            }
+            & $cargoExe run --manifest-path $manifestPath --bin leuild-builder-cli -- @forwardArgs
         }
     }
     exit $LASTEXITCODE

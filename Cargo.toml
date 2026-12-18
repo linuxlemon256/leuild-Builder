@@ -1,16 +1,39 @@
 [package]
 name = "leuild-builder"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
-rust-version = "1.85"
-description = "A zero-dependency Rust agent skeleton for task planning and tool execution"
+rust-version = "1.95"
+default-run = "leuild-builder"
+description = "A Rust working-agent desktop application and CLI for task planning and safe tool execution"
 license = "Apache-2.0"
 repository = "https://github.com/linuxlemon256/leuild-Builder"
 readme = "README.md"
-keywords = ["agent", "cli", "automation", "tools"]
-categories = ["command-line-utilities", "development-tools"]
+keywords = ["agent", "gui", "cli", "automation", "tools"]
+categories = ["gui", "command-line-utilities", "development-tools"]
+
+[features]
+default = ["gui"]
+gui = ["dep:eframe"]
+
+[[bin]]
+name = "leuild-builder"
+path = "src/main.rs"
+required-features = ["gui"]
+
+[[bin]]
+name = "leuild-builder-cli"
+path = "src/bin/leuild-builder-cli.rs"
 
 [dependencies]
+eframe = { version = "0.38.1", optional = true, default-features = false, features = [
+    "accesskit",
+    "clipboard",
+    "default_fonts",
+    "glow",
+    "system_fonts",
+    "wayland",
+    "x11",
+] }
 
 [lints.rust]
 unsafe_code = "forbid"

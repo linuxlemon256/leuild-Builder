@@ -1,9 +1,11 @@
-//! Core library for `leuild-builder`, a zero-dependency Rust working-agent skeleton.
+//! Core library for `leuild-builder`, a Rust working-agent desktop application and CLI.
 
 pub mod agent;
 pub mod cli;
 pub mod config;
 pub mod error;
+#[cfg(feature = "gui")]
+pub mod gui;
 pub mod provider;
 pub mod tools;
 

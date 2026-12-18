@@ -275,7 +275,7 @@ fn cli_dispatch_supports_tools_doctor_version_and_run() {
     cli::dispatch(cli::Command::Version, config.clone(), &mut version_out)
         .expect("version command should succeed");
     let version_text = String::from_utf8(version_out).expect("utf8 output");
-    assert!(version_text.contains("leuild-builder 0.1.0"));
+    assert!(version_text.contains(concat!("leuild-builder ", env!("CARGO_PKG_VERSION"))));
 
     let mut run_out = Vec::new();
     let run_cmd = cli::parse_args([
@@ -296,7 +296,7 @@ fn cli_dispatch_supports_tools_doctor_version_and_run() {
 
 #[test]
 fn binary_handles_invalid_env_for_help_tools_override_and_doctor() {
-    let bin = env!("CARGO_BIN_EXE_leuild-builder");
+    let bin = env!("CARGO_BIN_EXE_leuild-builder-cli");
 
     for sub in ["--help", "--version", "tools"] {
         let output = ProcessCommand::new(bin)
