@@ -1,5 +1,7 @@
 # leuild-Builder
 
+**English** | [简体中文](./README.zh-CN.md)
+
 [![Rust Edition](https://img.shields.io/badge/Rust-2024%20Edition-orange.svg)](https://www.rust-lang.org/)
 [![Dependencies](https://img.shields.io/badge/Dependencies-0%20external%20crates-brightgreen.svg)](./Cargo.toml)
 [![License](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](./LICENSE)
@@ -82,7 +84,7 @@ cargo run -- run --workspace . --max-steps 4 --verbose -- /read Cargo.toml
 The built-in `LocalRuleProvider` runs completely offline so you can verify the tool loop before wiring a real LLM backend:
 
 - `/workspace` (aliases: `workspace`, `inspect workspace`) — invokes `workspace_info` to list top-level workspace entries
-- `/read <relative-path>` — invokes `read_file` (relative paths strictly confined inside `workspace_root`, max 64 KiB)
+- `/read <relative-path>` — invokes `read_file` to read UTF-8 text files (relative paths strictly confined inside `workspace_root`, max 64 KiB)
 - `/echo <text>` — invokes `echo` for pipeline verification
 - Any other prompt — prints a summary with the currently registered tools
 
@@ -102,6 +104,7 @@ leuild-Builder/
 ├── Cargo.toml
 ├── LICENSE
 ├── README.md
+├── README.zh-CN.md
 ├── run.ps1
 ├── src/
 │   ├── agent.rs
@@ -145,7 +148,7 @@ leuild-Builder/
 .\run.ps1 build
 .\run.ps1 test
 
-# Optional: requires rustup components `clippy` and `rustfmt`
+# Optional: requires rustup components clippy and rustfmt
 .\run.ps1 lint
 .\run.ps1 fmt
 ```
