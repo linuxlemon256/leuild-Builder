@@ -1,0 +1,16 @@
+[package]
+name = "leuild-builder"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "A zero-dependency Rust agent skeleton for task planning and tool execution"
+license = "Apache-2.0"
+repository = "https://github.com/linuxlemon256/leuild-Builder"
+readme = "README.md"
+keywords = ["agent", "cli", "automation", "tools"]
+categories = ["command-line-utilities", "development-tools"]
+
+[dependencies]
+
+[lints.rust]
+unsafe_code = "forbid"

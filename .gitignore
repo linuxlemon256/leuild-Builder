@@ -1,0 +1,19 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+
+# Project-local runtime & temporary directories
+/.tmp/
+/build/
+/data/
+/dist/
+/logs/
+
+# Local secrets & overrides
+.env
+.env.*
+*.local.toml
+
+# Editor / OS clutter
+.DS_Store
+Thumbs.db
