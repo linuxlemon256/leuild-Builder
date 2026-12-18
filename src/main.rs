@@ -5,15 +5,17 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use leuild_builder::config::{DEFAULT_AGENT_NAME, DEFAULT_MAX_STEPS, DEFAULT_MODEL, MAX_ALLOWED_STEPS};
-use leuild_builder::{AgentConfig, gui};
+use leuild_builder::gui::{self, UiLanguage};
+use leuild_builder::AgentConfig;
 
 fn main() -> ExitCode {
-    let (config, startup_notice) = load_gui_config_with(env::args().skip(1), |key| match env::var(key) {
-        Ok(value) => Ok(Some(value)),
-        Err(env::VarError::NotPresent) => Ok(None),
-        Err(env::VarError::NotUnicode(_)) => Err(format!("{key} contains invalid UTF-8")),
-    });
-    match gui::launch(config, startup_notice) {
+    let (config, language, startup_notice) =
+        load_gui_config_with(env::args().skip(1), |key| match env::var(key) {
+            Ok(value) => Ok(Some(value)),
+            Err(env::VarError::NotPresent) => Ok(None),
+            Err(env::VarError::NotUnicode(_)) => Err(format!("{key} contains invalid UTF-8")),
+        });
+    match gui::launch_with_language(config, startup_notice, language) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("failed to launch desktop window: {err}");
@@ -22,7 +24,7 @@ fn main() -> ExitCode {
     }
 }
 
-fn load_gui_config_with<I, F>(args: I, lookup: F) -> (AgentConfig, Option<String>)
+fn load_gui_config_with<I, F>(args: I, lookup: F) -> (AgentConfig, UiLanguage, Option<String>)
 where
     I: IntoIterator<Item = String>,
     F: Fn(&str) -> std::result::Result<Option<String>, String>,
@@ -31,6 +33,7 @@ where
         verbose: true,
         ..AgentConfig::default()
     };
+    let mut language = UiLanguage::default();
     let mut warnings = Vec::new();
 
     match lookup("LEUILD_AGENT_NAME") {
@@ -95,6 +98,17 @@ where
         Err(msg) => warnings.push(msg),
     }
 
+    match lookup("LEUILD_LANG") {
+        Ok(Some(raw)) => match UiLanguage::parse(&raw) {
+            Some(parsed) => language = parsed,
+            None => warnings.push(format!(
+                "LEUILD_LANG='{raw}' is invalid (expected en/zh); using English."
+            )),
+        },
+        Ok(None) => {}
+        Err(msg) => warnings.push(msg),
+    }
+
     let items: Vec<String> = args.into_iter().collect();
     let mut idx = 0;
     while idx < items.len() {
@@ -127,6 +141,21 @@ where
                 }
                 None => {
                     warnings.push("--max-steps requires a positive integer.".to_string());
+                }
+            },
+            "--lang" => match items.get(idx + 1) {
+                Some(raw) => {
+                    match UiLanguage::parse(raw) {
+                        Some(parsed) => language = parsed,
+                        None => warnings.push(format!(
+                            "--lang '{raw}' is invalid (expected en/zh); ignored."
+                        )),
+                    }
+                    idx += 2;
+                    continue;
+                }
+                None => {
+                    warnings.push("--lang requires a language code (en or zh).".to_string());
                 }
             },
             "-v" | "--verbose" => {
@@ -165,7 +194,7 @@ where
     } else {
         Some(warnings.join(" "))
     };
-    (config, notice)
+    (config, language, notice)
 }
 
 #[cfg(test)]
@@ -179,7 +208,7 @@ mod tests {
         vars.insert("LEUILD_MAX_STEPS", "0");
         vars.insert("LEUILD_MODEL", "custom-local");
 
-        let (cfg, notice) = load_gui_config_with(
+        let (cfg, lang, notice) = load_gui_config_with(
             vec!["--workspace".to_string(), "my-repo".to_string()],
             |k| Ok(vars.get(k).map(|v| (*v).to_string())),
         );
@@ -188,12 +217,15 @@ mod tests {
         assert_eq!(cfg.model, "custom-local");
         assert_eq!(cfg.max_steps, DEFAULT_MAX_STEPS);
         assert!(cfg.verbose);
-        assert!(notice.as_deref().is_some_and(|n| n.contains("LEUILD_MAX_STEPS")));
+        assert_eq!(lang, UiLanguage::En);
+        assert!(notice
+            .as_deref()
+            .is_some_and(|n| n.contains("LEUILD_MAX_STEPS")));
     }
 
     #[test]
     fn reports_unknown_flags_and_legacy_cli_subcommands() {
-        let (_cfg, notice) = load_gui_config_with(
+        let (_cfg, _lang, notice) = load_gui_config_with(
             vec!["doctor".to_string(), "--bogus".to_string()],
             |_| Ok(None),
         );
@@ -204,7 +236,7 @@ mod tests {
 
     #[test]
     fn respects_explicit_false_verbose_env_and_cli_override() {
-        let (cfg_false, notice_false) = load_gui_config_with(Vec::new(), |k| {
+        let (cfg_false, _lang, notice_false) = load_gui_config_with(Vec::new(), |k| {
             Ok(if k == "LEUILD_VERBOSE" {
                 Some("false".to_string())
             } else {
@@ -214,8 +246,12 @@ mod tests {
         assert!(!cfg_false.verbose);
         assert!(notice_false.is_none());
 
-        let (cfg_override, _) = load_gui_config_with(
-            vec!["--verbose".to_string(), "--max-steps".to_string(), "12".to_string()],
+        let (cfg_override, _lang, _) = load_gui_config_with(
+            vec![
+                "--verbose".to_string(),
+                "--max-steps".to_string(),
+                "12".to_string(),
+            ],
             |k| {
                 Ok(if k == "LEUILD_VERBOSE" {
                     Some("false".to_string())
@@ -226,5 +262,38 @@ mod tests {
         );
         assert!(cfg_override.verbose);
         assert_eq!(cfg_override.max_steps, 12);
+    }
+
+    #[test]
+    fn supports_env_and_cli_ui_language_override() {
+        let (_cfg, env_zh, notice) = load_gui_config_with(Vec::new(), |k| {
+            Ok(if k == "LEUILD_LANG" {
+                Some("zh-CN".to_string())
+            } else {
+                None
+            })
+        });
+        assert_eq!(env_zh, UiLanguage::Zh);
+        assert!(notice.is_none());
+
+        let (_cfg, cli_en, cli_notice) = load_gui_config_with(
+            vec!["--lang".to_string(), "en".to_string()],
+            |k| {
+                Ok(if k == "LEUILD_LANG" {
+                    Some("zh".to_string())
+                } else {
+                    None
+                })
+            },
+        );
+        assert_eq!(cli_en, UiLanguage::En);
+        assert!(cli_notice.is_none());
+
+        let (_cfg, fallback_en, bad_notice) = load_gui_config_with(
+            vec!["--lang".to_string(), "jp".to_string()],
+            |_| Ok(None),
+        );
+        assert_eq!(fallback_en, UiLanguage::En);
+        assert!(bad_notice.as_deref().is_some_and(|m| m.contains("--lang")));
     }
 }

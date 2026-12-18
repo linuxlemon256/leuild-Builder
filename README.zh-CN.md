@@ -14,7 +14,7 @@
 
 `leuild-Builder` 基于同一套 Rust 核心库同时提供两个原生可执行程序：
 
-- **`leuild-builder`**：原生桌面图形工作台（基于 `eframe` / `egui` 与 OpenGL `glow` 后端，内置系统字体中文回退），Windows Release 版双击直接打开窗体，无背景黑框。
+- **`leuild-builder`**：原生桌面图形工作台（基于 `eframe` / `egui` 与 OpenGL `glow` 后端，内置系统字体中文回退并支持中英双界面一键切换），Windows Release 版双击直接打开窗体，无背景黑框。
 - **`leuild-builder-cli`**：适合脚本与终端调用的命令行工具，支持 `run`、`tools`、`doctor`、`version` 与 `help`。
 
 ```mermaid
@@ -44,14 +44,16 @@ flowchart LR
 # 通过 run.ps1 启动桌面窗口
 .\run.ps1 run
 
-# 指定初始工作区、步数上限或步骤轨迹开关启动
-.\run.ps1 run --workspace . --max-steps 12 --verbose
+# 指定初始工作区、步数上限、界面语言或步骤轨迹开关启动
+.\run.ps1 run --workspace . --max-steps 12 --lang zh --verbose
 
 # 编译 Release 优化版双可执行文件（target\release\leuild-builder.exe 与 leuild-builder-cli.exe）
 .\run.ps1 build --release
 ```
 
-桌面工作台快捷键：
+桌面工作台快捷操作：
+- 顶栏 `中文` / `EN` 按钮：实时切换简体中文与英文界面（默认英文）
+- 顶栏 `Dark` / `Light`（`深色` / `浅色`）按钮：切换暖纸白与深石墨主题
 - `Enter`：提交当前任务提示词
 - `F5`：执行 `doctor` 工作区与配置体检
 - `Ctrl+L`：清空当前执行记录
@@ -162,6 +164,7 @@ leuild-Builder/
 | `LEUILD_MAX_STEPS` | `8` | 单次任务最大步数预算（`1..=128`） |
 | `LEUILD_MODEL` | `local-rule-v1` | 透传给 `ProviderRequest` 的模型标识 |
 | `LEUILD_VERBOSE` | `false`（GUI 默认 `true`） | 是否打印步骤轨迹（`true`/`false`/`1`/`0`/`yes`/`no`/`on`/`off`） |
+| `LEUILD_LANG` | `en` | 桌面界面初始语言（`en` / `zh`） |
 
 </details>
 

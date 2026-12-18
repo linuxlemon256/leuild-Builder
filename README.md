@@ -14,7 +14,7 @@
 
 `leuild-Builder` ships two native binaries built on the same Rust core:
 
-- **`leuild-builder`** — a native desktop workbench (`eframe` / `egui`, OpenGL `glow` backend with automatic system CJK font support) that launches directly on double-click with no console window on Windows release builds.
+- **`leuild-builder`** — a native desktop workbench (`eframe` / `egui`, OpenGL `glow` backend with automatic system CJK font support and one-click English / Simplified Chinese UI switching) that launches directly on double-click with no console window on Windows release builds.
 - **`leuild-builder-cli`** — a scriptable terminal CLI for `run`, `tools`, `doctor`, `version`, and `help`.
 
 ```mermaid
@@ -44,14 +44,16 @@ Double-click `leuild-builder.exe` from a release package (or `target\release\leu
 # Launch desktop window via run.ps1
 .\run.ps1 run
 
-# Or pass initial workspace / step-budget / trace flags
-.\run.ps1 run --workspace . --max-steps 12 --verbose
+# Or pass initial workspace / step-budget / language / trace flags
+.\run.ps1 run --workspace . --max-steps 12 --lang zh --verbose
 
 # Build optimized release executables (target\release\leuild-builder.exe & leuild-builder-cli.exe)
 .\run.ps1 build --release
 ```
 
-Keyboard shortcuts inside the desktop workbench:
+Keyboard & top-bar controls inside the desktop workbench:
+- `中文` / `EN` button — switch UI language live between English (default) and Simplified Chinese
+- `Dark` / `Light` button — toggle neutral dark / warm-paper light themes
 - `Enter` — submit the current task prompt
 - `F5` — run the `doctor` workspace/configuration check
 - `Ctrl+L` — clear execution history
@@ -162,6 +164,7 @@ leuild-Builder/
 | `LEUILD_MAX_STEPS` | `8` | Step budget per task (`1..=128`) |
 | `LEUILD_MODEL` | `local-rule-v1` | Model identifier passed to `ProviderRequest` |
 | `LEUILD_VERBOSE` | `false` (`true` default in GUI) | Print step trace (`true`/`false`/`1`/`0`/`yes`/`no`/`on`/`off`) |
+| `LEUILD_LANG` | `en` | Initial desktop GUI language (`en` / `zh`) |
 
 </details>
 

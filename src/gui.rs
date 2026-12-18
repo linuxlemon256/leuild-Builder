@@ -12,6 +12,46 @@ use crate::error::AgentError;
 use crate::provider::{LocalRuleProvider, Provider};
 use crate::tools::{ToolRegistry, ToolSpec};
 
+/// Display language for the desktop workbench UI.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum UiLanguage {
+    #[default]
+    En,
+    Zh,
+}
+
+impl UiLanguage {
+    /// Parses a language code from CLI flags or `LEUILD_LANG`.
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "en" | "en-us" | "en_us" | "english" => Some(Self::En),
+            "zh" | "zh-cn" | "zh_cn" | "zh-hans" | "cn" | "chinese" | "中文" => Some(Self::Zh),
+            _ => None,
+        }
+    }
+
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::En => Self::Zh,
+            Self::Zh => Self::En,
+        }
+    }
+
+    pub fn switch_button_label(self) -> &'static str {
+        match self {
+            Self::En => "中文",
+            Self::Zh => "EN",
+        }
+    }
+
+    fn text(self, en: &'static str, zh: &'static str) -> &'static str {
+        match self {
+            Self::En => en,
+            Self::Zh => zh,
+        }
+    }
+}
+
 /// Workspace directory health summary rendered in the left rail.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkspaceStatus {
@@ -37,12 +77,12 @@ impl WorkspaceStatus {
         }
     }
 
-    pub fn label(self) -> &'static str {
+    pub fn label(self, lang: UiLanguage) -> &'static str {
         match self {
-            Self::Ready => "Ready (directory)",
-            Self::Missing => "Missing path",
-            Self::NotDirectory => "Not a directory",
-            Self::Empty => "Path is empty",
+            Self::Ready => lang.text("Ready (directory)", "就绪（目录有效）"),
+            Self::Missing => lang.text("Missing path", "路径不存在"),
+            Self::NotDirectory => lang.text("Not a directory", "不是目录"),
+            Self::Empty => lang.text("Path is empty", "路径为空"),
         }
     }
 }
@@ -78,6 +118,7 @@ pub struct GuiState {
     pub max_steps: usize,
     pub verbose: bool,
     pub dark_mode: bool,
+    pub language: UiLanguage,
     pub task_input: String,
     pub banner_notice: Option<String>,
     pub entries: Vec<TranscriptEntry>,
@@ -92,6 +133,14 @@ pub struct GuiState {
 
 impl GuiState {
     pub fn new(config: AgentConfig, startup_notice: Option<String>) -> Self {
+        Self::with_language(config, startup_notice, UiLanguage::default())
+    }
+
+    pub fn with_language(
+        config: AgentConfig,
+        startup_notice: Option<String>,
+        language: UiLanguage,
+    ) -> Self {
         let registry = ToolRegistry::with_defaults();
         let workspace_input = config.workspace_root.display().to_string();
         let initial_ws_status = WorkspaceStatus::check(&workspace_input);
@@ -104,6 +153,7 @@ impl GuiState {
             max_steps: config.max_steps.clamp(1, MAX_ALLOWED_STEPS),
             verbose: config.verbose,
             dark_mode: false,
+            language,
             task_input: String::new(),
             banner_notice: startup_notice,
             entries: Vec::new(),
@@ -113,6 +163,10 @@ impl GuiState {
             needs_input_focus: true,
             last_copied_entry_id: None,
         }
+    }
+
+    pub fn toggle_language(&mut self) {
+        self.language = self.language.toggle();
     }
 
     pub fn is_running(&self) -> bool {
@@ -207,7 +261,11 @@ impl GuiState {
 
         let trimmed = prompt.trim().to_string();
         if trimmed.is_empty() {
-            self.banner_notice = Some("Task prompt must not be empty.".to_string());
+            self.banner_notice = Some(
+                self.language
+                    .text("Task prompt must not be empty.", "任务提示词不能为空。")
+                    .to_string(),
+            );
             return;
         }
 
@@ -306,6 +364,18 @@ impl GuiState {
     }
 }
 
+fn localized_tool_description<'a>(spec: &'a ToolSpec, lang: UiLanguage) -> &'a str {
+    if lang == UiLanguage::En {
+        return &spec.description;
+    }
+    match spec.name.as_str() {
+        "echo" => "回显输入文本，用于验证工具链路",
+        "read_file" => "读取工作区根目录内的 UTF-8 文本文件",
+        "workspace_info" => "巡检工作区顶层文件与目录",
+        _ => &spec.description,
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Palette {
     canvas_bg: Color32,
@@ -373,9 +443,9 @@ struct DesktopApp {
 }
 
 impl DesktopApp {
-    fn new(config: AgentConfig, startup_notice: Option<String>) -> Self {
+    fn new(config: AgentConfig, startup_notice: Option<String>, language: UiLanguage) -> Self {
         Self {
-            state: GuiState::new(config, startup_notice),
+            state: GuiState::with_language(config, startup_notice, language),
             applied_dark_mode: None,
         }
     }
@@ -449,21 +519,36 @@ impl DesktopApp {
         }
     }
 
-    fn render_header(&mut self, ui: &mut egui::Ui, p: Palette) -> bool {
+    fn render_header(&mut self, ui: &mut egui::Ui, p: Palette) -> (bool, bool) {
         let frame = egui::Frame::new()
             .fill(p.chrome_bg)
             .inner_margin(Margin::symmetric(16, 10));
 
         let ctx = ui.ctx().clone();
+        let lang = self.state.language;
         let mut theme_toggled = false;
+        let mut lang_toggled = false;
         egui::Panel::top("header_bar")
             .frame(frame)
             .show(ui, |ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let lang_hover = lang.text(
+                        "Switch UI language to Simplified Chinese",
+                        "切换界面语言为英文",
+                    );
+                    if ui
+                        .button(lang.switch_button_label())
+                        .on_hover_text(lang_hover)
+                        .clicked()
+                    {
+                        self.state.toggle_language();
+                        lang_toggled = true;
+                    }
+
                     let theme_label = if self.state.dark_mode {
-                        "Light"
+                        lang.text("Light", "浅色")
                     } else {
-                        "Dark"
+                        lang.text("Dark", "深色")
                     };
                     if ui.button(theme_label).clicked() {
                         self.state.dark_mode = !self.state.dark_mode;
@@ -473,26 +558,35 @@ impl DesktopApp {
                     if ui
                         .add_enabled(
                             !self.state.is_running() && !self.state.entries.is_empty(),
-                            egui::Button::new("Clear"),
+                            egui::Button::new(lang.text("Clear", "清空")),
                         )
-                        .on_hover_text("Clear execution history (Ctrl+L)")
+                        .on_hover_text(lang.text(
+                            "Clear execution history (Ctrl+L)",
+                            "清空执行记录 (Ctrl+L)",
+                        ))
                         .clicked()
                     {
                         self.state.clear_history();
                     }
 
                     if ui
-                        .add_enabled(!self.state.is_running(), egui::Button::new("Doctor"))
-                        .on_hover_text("Validate configuration and workspace (F5)")
+                        .add_enabled(
+                            !self.state.is_running(),
+                            egui::Button::new(lang.text("Doctor", "体检")),
+                        )
+                        .on_hover_text(lang.text(
+                            "Validate configuration and workspace (F5)",
+                            "校验配置与工作区目录 (F5)",
+                        ))
                         .clicked()
                     {
                         self.state.run_doctor(Some(ctx.clone()));
                     }
 
                     let (status_text, status_color) = if self.state.is_running() {
-                        ("Running...", p.accent)
+                        (lang.text("Running...", "运行中..."), p.accent)
                     } else {
-                        ("Ready", p.ok_ink)
+                        (lang.text("Ready", "就绪"), p.ok_ink)
                     };
                     ui.label(
                         RichText::new(status_text)
@@ -529,7 +623,7 @@ impl DesktopApp {
                     });
                 });
             });
-        theme_toggled
+        (theme_toggled, lang_toggled)
     }
 
     fn render_sidebar(&mut self, ui: &mut egui::Ui, p: Palette) {
@@ -538,6 +632,7 @@ impl DesktopApp {
             .inner_margin(Margin::symmetric(14, 14));
 
         let ctx = ui.ctx().clone();
+        let lang = self.state.language;
         egui::Panel::left("workbench_rail")
             .resizable(true)
             .default_size(286.0)
@@ -546,11 +641,11 @@ impl DesktopApp {
             .frame(frame)
             .show(ui, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
-                    section_heading(ui, "WORKSPACE", p);
+                    section_heading(ui, lang.text("WORKSPACE", "工作区"), p);
                     ui.add(
                         egui::TextEdit::singleline(&mut self.state.workspace_input)
                             .desired_width(f32::INFINITY)
-                            .hint_text("Workspace directory path"),
+                            .hint_text(lang.text("Workspace directory path", "工作区目录路径")),
                     );
 
                     let ws_status = self.state.workspace_status();
@@ -560,14 +655,17 @@ impl DesktopApp {
                     };
                     ui.horizontal(|ui| {
                         ui.label(
-                            RichText::new(format!("● {}", ws_status.label()))
+                            RichText::new(format!("● {}", ws_status.label(lang)))
                                 .size(12.0)
                                 .color(status_color),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui
-                                .small_button("Use CWD")
-                                .on_hover_text("Reset workspace to current directory")
+                                .small_button(lang.text("Use CWD", "当前目录"))
+                                .on_hover_text(lang.text(
+                                    "Reset workspace to current directory",
+                                    "重置为当前工作目录",
+                                ))
                                 .clicked()
                             {
                                 self.state.reset_workspace_to_cwd();
@@ -577,8 +675,12 @@ impl DesktopApp {
 
                     hairline(ui, p);
 
-                    section_heading(ui, "PARAMETERS", p);
-                    ui.label(RichText::new("Agent name").size(12.0).color(p.ink_secondary));
+                    section_heading(ui, lang.text("PARAMETERS", "运行参数"), p);
+                    ui.label(
+                        RichText::new(lang.text("Agent name", "Agent 名称"))
+                            .size(12.0)
+                            .color(p.ink_secondary),
+                    );
                     ui.add(
                         egui::TextEdit::singleline(&mut self.state.agent_name_input)
                             .desired_width(f32::INFINITY),
@@ -586,7 +688,11 @@ impl DesktopApp {
 
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("Max steps").size(12.0).color(p.ink_secondary));
+                        ui.label(
+                            RichText::new(lang.text("Max steps", "最大步数"))
+                                .size(12.0)
+                                .color(p.ink_secondary),
+                        );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.add(
                                 egui::DragValue::new(&mut self.state.max_steps)
@@ -596,23 +702,34 @@ impl DesktopApp {
                         });
                     });
 
-                    ui.checkbox(&mut self.state.verbose, "Show step trace (verbose)");
+                    ui.checkbox(
+                        &mut self.state.verbose,
+                        lang.text("Show step trace (verbose)", "显示步骤轨迹 (verbose)"),
+                    );
 
                     hairline(ui, p);
 
-                    section_heading(ui, "QUICK DIRECTIVES", p);
+                    section_heading(ui, lang.text("QUICK DIRECTIVES", "快捷指令"), p);
                     let disabled = self.state.is_running();
-                    for (directive, desc) in [
-                        ("/workspace", "List top-level entries"),
-                        ("/read Cargo.toml", "Read Cargo.toml safely"),
-                        ("/echo hello agent", "Test echo tool loop"),
+                    for (directive, desc_en, desc_zh) in [
+                        ("/workspace", "List top-level entries", "列出工作区顶层条目"),
+                        (
+                            "/read Cargo.toml",
+                            "Read Cargo.toml safely",
+                            "安全读取 Cargo.toml",
+                        ),
+                        (
+                            "/echo hello agent",
+                            "Test echo tool loop",
+                            "测试 echo 工具调用链路",
+                        ),
                     ] {
                         let resp = ui.add_enabled(
                             !disabled,
                             egui::Button::new(RichText::new(directive).monospace().size(12.5))
                                 .min_size(Vec2::new(ui.available_width(), 28.0)),
                         );
-                        if resp.on_hover_text(desc).clicked() {
+                        if resp.on_hover_text(lang.text(desc_en, desc_zh)).clicked() {
                             self.state
                                 .submit_task(directive.to_string(), Some(ctx.clone()));
                         }
@@ -620,11 +737,13 @@ impl DesktopApp {
 
                     hairline(ui, p);
 
-                    section_heading(
-                        ui,
-                        &format!("REGISTERED TOOLS ({})", self.state.tool_specs.len()),
-                        p,
-                    );
+                    let tools_title = match lang {
+                        UiLanguage::En => {
+                            format!("REGISTERED TOOLS ({})", self.state.tool_specs.len())
+                        }
+                        UiLanguage::Zh => format!("已注册工具 ({})", self.state.tool_specs.len()),
+                    };
+                    section_heading(ui, &tools_title, p);
                     for spec in &self.state.tool_specs {
                         ui.label(
                             RichText::new(&spec.name)
@@ -635,7 +754,7 @@ impl DesktopApp {
                         );
                         ui.add(
                             egui::Label::new(
-                                RichText::new(&spec.description)
+                                RichText::new(localized_tool_description(spec, lang))
                                     .size(11.5)
                                     .color(p.ink_secondary),
                             )
@@ -653,12 +772,13 @@ impl DesktopApp {
             .inner_margin(Margin::symmetric(18, 12));
 
         let ctx = ui.ctx().clone();
+        let lang = self.state.language;
         egui::Panel::bottom("task_composer")
             .frame(frame)
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new("Task prompt / 任务输入")
+                        RichText::new(lang.text("Task prompt", "任务输入"))
                             .size(12.0)
                             .strong()
                             .color(p.ink_secondary),
@@ -666,9 +786,12 @@ impl DesktopApp {
                     if ui.available_width() >= 220.0 {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.label(
-                                RichText::new("Enter run · F5 doctor · Ctrl+L clear")
-                                    .size(11.5)
-                                    .color(p.ink_secondary),
+                                RichText::new(lang.text(
+                                    "Enter run · F5 doctor · Ctrl+L clear",
+                                    "Enter 运行 · F5 体检 · Ctrl+L 清空",
+                                ))
+                                .size(11.5)
+                                .color(p.ink_secondary),
                             );
                         });
                     }
@@ -686,7 +809,10 @@ impl DesktopApp {
                     let edit = egui::TextEdit::singleline(&mut self.state.task_input)
                         .desired_width(input_width)
                         .min_size(Vec2::new(input_width, 32.0))
-                        .hint_text("输入 /workspace、/read README.md、/echo 你好 或任意任务...");
+                        .hint_text(lang.text(
+                            "Type /workspace, /read README.md, /echo hello, or any task...",
+                            "输入 /workspace、/read README.md、/echo 你好 或任意任务...",
+                        ));
                     let resp = ui.add(edit);
 
                     if self.state.needs_input_focus {
@@ -702,9 +828,9 @@ impl DesktopApp {
                     }
 
                     let btn_text = if self.state.is_running() {
-                        "Running..."
+                        lang.text("Running...", "运行中...")
                     } else {
-                        "Run"
+                        lang.text("Run", "运行")
                     };
                     let (btn_fg, btn_fill, btn_stroke) = if can_submit {
                         (p.accent_ink, p.accent, p.accent_hover)
@@ -738,6 +864,7 @@ impl DesktopApp {
             .inner_margin(Margin::symmetric(24, 18));
 
         let ctx = ui.ctx().clone();
+        let lang = self.state.language;
         egui::CentralPanel::default().frame(frame).show(ui, |ui| {
             if let Some(notice) = self.state.banner_notice.clone() {
                 egui::Frame::new()
@@ -747,20 +874,17 @@ impl DesktopApp {
                     .inner_margin(Margin::symmetric(12, 8))
                     .show(ui, |ui| {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
-                            if ui.small_button("Dismiss").clicked() {
+                            if ui.small_button(lang.text("Dismiss", "关闭")).clicked() {
                                 self.state.banner_notice = None;
                             }
-                            ui.with_layout(
-                                egui::Layout::top_down(egui::Align::LEFT),
-                                |ui| {
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(notice).size(12.5).color(p.error_ink),
-                                        )
-                                        .wrap(),
-                                    );
-                                },
-                            );
+                            ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(notice).size(12.5).color(p.error_ink),
+                                    )
+                                    .wrap(),
+                                );
+                            });
                         });
                     });
                 ui.add_space(12.0);
@@ -783,7 +907,7 @@ impl DesktopApp {
                         if idx > 0 {
                             hairline(ui, p);
                         }
-                        render_entry(ui, entry, show_trace, last_copied, p, &mut copied_event);
+                        render_entry(ui, entry, show_trace, last_copied, lang, p, &mut copied_event);
                     }
 
                     if let Some((entry_id, text)) = copied_event {
@@ -795,10 +919,14 @@ impl DesktopApp {
                         if !self.state.entries.is_empty() {
                             hairline(ui, p);
                         }
+                        let running_line = match lang {
+                            UiLanguage::En => format!("Running task: {active_prompt}"),
+                            UiLanguage::Zh => format!("正在执行任务：{active_prompt}"),
+                        };
                         ui.horizontal_wrapped(|ui| {
                             ui.label(RichText::new("●").size(12.0).color(p.accent));
                             ui.label(
-                                RichText::new(format!("Running task: {active_prompt}"))
+                                RichText::new(running_line)
                                     .size(13.5)
                                     .strong()
                                     .color(p.ink_primary),
@@ -810,9 +938,10 @@ impl DesktopApp {
     }
 
     fn render_empty_state(&mut self, ui: &mut egui::Ui, p: Palette, ctx: egui::Context) {
+        let lang = self.state.language;
         ui.add_space(28.0);
         ui.label(
-            RichText::new("Working Agent Workbench")
+            RichText::new(lang.text("Working Agent Workbench", "工作型 Agent 工作台"))
                 .size(24.0)
                 .strong()
                 .color(p.ink_primary),
@@ -820,19 +949,12 @@ impl DesktopApp {
         ui.add_space(6.0);
         ui.add(
             egui::Label::new(
-                RichText::new(
+                RichText::new(lang.text(
                     "Enter a task in the bottom bar or launch a starter directive below. Built-in tools run offline inside the selected workspace.",
-                )
+                    "在下方输入任务，或点击快捷入口运行内置离线工具循环。所有内置工具均在选定工作区内安全运行。",
+                ))
                 .size(13.5)
                 .color(p.ink_secondary),
-            )
-            .wrap(),
-        );
-        ui.add(
-            egui::Label::new(
-                RichText::new("在下方输入任务，或点击快捷入口运行内置离线工具循环。")
-                    .size(13.0)
-                    .color(p.ink_secondary),
             )
             .wrap(),
         );
@@ -840,21 +962,36 @@ impl DesktopApp {
         ui.add_space(18.0);
         ui.horizontal_wrapped(|ui| {
             if ui
-                .button(RichText::new("Inspect Workspace (/workspace)").size(13.0))
+                .button(
+                    RichText::new(lang.text(
+                        "Inspect Workspace (/workspace)",
+                        "巡检工作区 (/workspace)",
+                    ))
+                    .size(13.0),
+                )
                 .clicked()
             {
                 self.state
                     .submit_task("/workspace".to_string(), Some(ctx.clone()));
             }
             if ui
-                .button(RichText::new("Read Cargo.toml (/read Cargo.toml)").size(13.0))
+                .button(
+                    RichText::new(lang.text(
+                        "Read Cargo.toml (/read Cargo.toml)",
+                        "读取 Cargo.toml (/read Cargo.toml)",
+                    ))
+                    .size(13.0),
+                )
                 .clicked()
             {
                 self.state
                     .submit_task("/read Cargo.toml".to_string(), Some(ctx.clone()));
             }
             if ui
-                .button(RichText::new("Run Doctor Check (F5)").size(13.0))
+                .button(
+                    RichText::new(lang.text("Run Doctor Check (F5)", "运行环境体检 (F5)"))
+                        .size(13.0),
+                )
                 .clicked()
             {
                 self.state.run_doctor(Some(ctx.clone()));
@@ -864,26 +1001,45 @@ impl DesktopApp {
         ui.add_space(22.0);
         hairline(ui, p);
         ui.label(
-            RichText::new("STARTER DIRECTIVES")
+            RichText::new(lang.text("STARTER DIRECTIVES", "内置示例指令"))
                 .size(11.0)
                 .strong()
                 .color(p.ink_secondary),
         );
         ui.add_space(6.0);
-        for (cmd, detail) in [
-            ("/workspace", "Inspect top-level files and directories in workspace_root"),
-            ("/read <relative-path>", "Read a UTF-8 file strictly inside workspace_root (max 64 KiB)"),
-            ("/echo <text>", "Echo text through the tool registry for pipeline checks"),
+        for (cmd_en, cmd_zh, detail_en, detail_zh) in [
+            (
+                "/workspace",
+                "/workspace",
+                "Inspect top-level files and directories in workspace_root",
+                "列出工作区根目录的顶层文件与目录",
+            ),
+            (
+                "/read <relative-path>",
+                "/read <相对路径>",
+                "Read a UTF-8 file strictly inside workspace_root (max 64 KiB)",
+                "安全读取工作区内的 UTF-8 文本文件（上限 64 KiB）",
+            ),
+            (
+                "/echo <text>",
+                "/echo <文本>",
+                "Echo text through the tool registry for pipeline checks",
+                "通过工具注册表回显文本，验证执行链路",
+            ),
         ] {
             ui.horizontal_wrapped(|ui| {
                 ui.label(
-                    RichText::new(cmd)
+                    RichText::new(lang.text(cmd_en, cmd_zh))
                         .monospace()
                         .strong()
                         .size(12.5)
                         .color(p.accent),
                 );
-                ui.label(RichText::new(detail).size(12.5).color(p.ink_secondary));
+                ui.label(
+                    RichText::new(lang.text(detail_en, detail_zh))
+                        .size(12.5)
+                        .color(p.ink_secondary),
+                );
             });
         }
     }
@@ -897,9 +1053,11 @@ impl eframe::App for DesktopApp {
         self.handle_shortcuts(&ctx);
 
         let initial_palette = Palette::for_mode(self.state.dark_mode);
-        let toggled = self.render_header(ui, initial_palette);
-        if toggled {
+        let (theme_toggled, lang_toggled) = self.render_header(ui, initial_palette);
+        if theme_toggled {
             self.apply_theme(&ctx);
+        }
+        if theme_toggled || lang_toggled {
             ctx.request_repaint();
         }
         let p = Palette::for_mode(self.state.dark_mode);
@@ -914,6 +1072,7 @@ fn render_entry(
     entry: &TranscriptEntry,
     show_trace: bool,
     last_copied_entry_id: Option<usize>,
+    lang: UiLanguage,
     p: Palette,
     copied_event: &mut Option<(usize, String)>,
 ) {
@@ -923,9 +1082,9 @@ fn render_entry(
             EntryOutcome::Error(err) => err.clone(),
         };
         let copy_label = if last_copied_entry_id == Some(entry.id) {
-            "Copied"
+            lang.text("Copied", "已复制")
         } else {
-            "Copy"
+            lang.text("Copy", "复制")
         };
         if ui.small_button(copy_label).clicked() {
             *copied_event = Some((entry.id, copy_text));
@@ -933,17 +1092,22 @@ fn render_entry(
 
         match &entry.outcome {
             EntryOutcome::Success { steps, .. } => {
-                let meta = if steps.is_empty() {
-                    "OK".to_string()
-                } else if steps.len() == 1 {
-                    "1 step · OK".to_string()
-                } else {
-                    format!("{} steps · OK", steps.len())
+                let meta = match (lang, steps.len()) {
+                    (UiLanguage::En, 0) => "OK".to_string(),
+                    (UiLanguage::En, 1) => "1 step · OK".to_string(),
+                    (UiLanguage::En, n) => format!("{n} steps · OK"),
+                    (UiLanguage::Zh, 0) => "完成".to_string(),
+                    (UiLanguage::Zh, n) => format!("{n} 步 · 完成"),
                 };
                 ui.label(RichText::new(meta).size(12.0).color(p.ok_ink));
             }
             EntryOutcome::Error(_) => {
-                ui.label(RichText::new("Error").size(12.0).strong().color(p.error_ink));
+                ui.label(
+                    RichText::new(lang.text("Error", "错误"))
+                        .size(12.0)
+                        .strong()
+                        .color(p.error_ink),
+                );
             }
         }
 
@@ -1050,8 +1214,17 @@ fn hairline(ui: &mut egui::Ui, p: Palette) {
     ui.add_space(8.0);
 }
 
-/// Launches the native desktop GUI window.
+/// Launches the native desktop GUI window with the default language (English).
 pub fn launch(config: AgentConfig, startup_notice: Option<String>) -> crate::Result<()> {
+    launch_with_language(config, startup_notice, UiLanguage::default())
+}
+
+/// Launches the native desktop GUI window with an explicit initial [`UiLanguage`].
+pub fn launch_with_language(
+    config: AgentConfig,
+    startup_notice: Option<String>,
+    language: UiLanguage,
+) -> crate::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(format!("leuild-Builder v{}", env!("CARGO_PKG_VERSION")))
@@ -1063,7 +1236,7 @@ pub fn launch(config: AgentConfig, startup_notice: Option<String>) -> crate::Res
     eframe::run_native(
         "leuild-Builder",
         options,
-        Box::new(move |_cc| Ok(Box::new(DesktopApp::new(config, startup_notice)))),
+        Box::new(move |_cc| Ok(Box::new(DesktopApp::new(config, startup_notice, language)))),
     )
     .map_err(|err| AgentError::Config(format!("failed to start desktop UI: {err}")))
 }
@@ -1081,6 +1254,22 @@ mod tests {
             }
             thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    #[test]
+    fn ui_language_parses_toggles_and_localizes_labels() {
+        assert_eq!(UiLanguage::default(), UiLanguage::En);
+        assert_eq!(UiLanguage::parse("en"), Some(UiLanguage::En));
+        assert_eq!(UiLanguage::parse("zh-CN"), Some(UiLanguage::Zh));
+        assert_eq!(UiLanguage::parse("中文"), Some(UiLanguage::Zh));
+        assert_eq!(UiLanguage::parse("fr"), None);
+
+        assert_eq!(UiLanguage::En.toggle(), UiLanguage::Zh);
+        assert_eq!(UiLanguage::Zh.toggle(), UiLanguage::En);
+        assert_eq!(UiLanguage::En.switch_button_label(), "中文");
+        assert_eq!(UiLanguage::Zh.switch_button_label(), "EN");
+        assert_eq!(WorkspaceStatus::Ready.label(UiLanguage::En), "Ready (directory)");
+        assert_eq!(WorkspaceStatus::Ready.label(UiLanguage::Zh), "就绪（目录有效）");
     }
 
     #[test]
@@ -1108,12 +1297,13 @@ mod tests {
 
     #[test]
     fn gui_state_surfaces_doctor_config_and_blank_prompt_errors() {
-        let mut state = GuiState::new(
+        let mut state = GuiState::with_language(
             AgentConfig {
                 workspace_root: PathBuf::from("nonexistent_dir_for_gui_test_999"),
                 ..AgentConfig::default()
             },
             None,
+            UiLanguage::Zh,
         );
         assert_eq!(state.workspace_status(), WorkspaceStatus::Missing);
 
@@ -1123,7 +1313,15 @@ mod tests {
         assert!(matches!(state.entries[0].outcome, EntryOutcome::Error(_)));
 
         state.submit_task("   ".to_string(), None);
-        assert!(state.banner_notice.is_some());
+        assert_eq!(state.banner_notice.as_deref(), Some("任务提示词不能为空。"));
+
+        state.toggle_language();
+        assert_eq!(state.language, UiLanguage::En);
+        state.submit_task("   ".to_string(), None);
+        assert_eq!(
+            state.banner_notice.as_deref(),
+            Some("Task prompt must not be empty.")
+        );
 
         // Invalid config error surfaces as EntryOutcome::Error without spawning a worker.
         state.agent_name_input = "   ".to_string();
