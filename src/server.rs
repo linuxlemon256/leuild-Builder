@@ -11,7 +11,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::agent::{Agent, StepRecord};
-use crate::config::{AgentConfig, DEFAULT_SERVER_BIND, MAX_ALLOWED_STEPS, validate_model_name};
+use crate::config::{
+    AgentConfig, DEFAULT_SERVER_BIND, MAX_ALLOWED_STEPS, PermissionMode, validate_model_name,
+};
 use crate::error::{AgentError, Result};
 use crate::llm::DynamicProvider;
 use crate::tools::ToolRegistry;
@@ -572,6 +574,7 @@ fn route_request(req: &HttpRequest, state: &SharedState) -> HttpResponse {
                 "provider": state.agent_config.protocol.as_str(),
                 "api_base_url": state.agent_config.effective_base_url(),
                 "model": state.agent_config.model,
+                "permission_mode": state.agent_config.permission_mode.as_str(),
                 "max_steps": state.agent_config.max_steps,
                 "timeout_secs": state.agent_config.timeout_secs,
                 "max_tokens": state.agent_config.max_tokens,
@@ -587,7 +590,7 @@ fn route_request(req: &HttpRequest, state: &SharedState) -> HttpResponse {
                     "POST /run requires Content-Type: application/json",
                 );
             }
-            handle_run(&req.body, &state.agent_config)
+            handle_run(&req.body, &state.agent_config, state.auth_token.is_some())
         }
         (_, "/tools" | "/v1/config" | "/run") => {
             HttpResponse::error(405, "Method Not Allowed", "HTTP method not allowed for route")
@@ -603,7 +606,7 @@ fn route_request(req: &HttpRequest, state: &SharedState) -> HttpResponse {
     }
 }
 
-fn handle_run(body: &[u8], base_config: &AgentConfig) -> HttpResponse {
+fn handle_run(body: &[u8], base_config: &AgentConfig, has_auth_token: bool) -> HttpResponse {
     let parsed: RunRequestBody = match serde_json::from_slice(body) {
         Ok(req) => req,
         Err(err) => {
@@ -617,6 +620,9 @@ fn handle_run(body: &[u8], base_config: &AgentConfig) -> HttpResponse {
     }
 
     let mut effective = base_config.clone();
+    if !has_auth_token {
+        effective.permission_mode = PermissionMode::ReadOnly;
+    }
     if let Some(limit) = parsed.max_steps {
         if limit == 0 || limit > MAX_ALLOWED_STEPS {
             return HttpResponse::error(
@@ -671,7 +677,8 @@ fn map_agent_error(err: AgentError) -> HttpResponse {
         AgentError::Provider(_) => HttpResponse::error(502, "Bad Gateway", err.to_string()),
         AgentError::ToolNotFound(_)
         | AgentError::ToolExecution { .. }
-        | AgentError::MaxStepsExceeded(_) => {
+        | AgentError::MaxStepsExceeded(_)
+        | AgentError::Cancelled => {
             HttpResponse::error(422, "Unprocessable Entity", err.to_string())
         }
         AgentError::Io(_) => HttpResponse::error(500, "Internal Server Error", err.to_string()),

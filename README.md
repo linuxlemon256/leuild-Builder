@@ -14,7 +14,7 @@
 
 `leuild-Builder` ships two native binaries built on the same Rust core:
 
-- **`leuild-builder`** — a native desktop workbench (`eframe` / `egui`, OpenGL `glow` backend with automatic system CJK font support and one-click English / Simplified Chinese UI switching), featuring sidebar controls for remote LLM APIs and a built-in local HTTP API server toggle.
+- **`leuild-builder`** — a native desktop working-agent workbench (`eframe` / `egui`, OpenGL `glow` backend with automatic system CJK font support and one-click English / Simplified Chinese switching), featuring multi-turn persistent chat sessions, full workspace tools (`list_dir`, `search_files`, line-ranged `read_file`, `write_file`, `edit_file`, `run_command`), interactive diff/command approval cards, live step streaming with Stop cancellation, optional OS-encrypted API key storage, and a built-in local HTTP API server toggle.
 - **`leuild-builder-cli`** — a scriptable terminal CLI supporting `run`, `serve`, `tools`, `doctor`, `version`, and `help`.
 
 ```mermaid
@@ -54,11 +54,31 @@ Double-click `leuild-builder.exe` from a release package (or `target\release\leu
 ```
 
 Keyboard & top-bar controls inside the desktop workbench:
+- `Chats` / `Settings` left-rail tabs — manage saved multi-turn sessions or configure API provider, permission mode, and local server
 - `中文` / `EN` button — switch UI language live between English (default) and Simplified Chinese
 - `Dark` / `Light` button — toggle neutral dark / warm-paper light themes
-- `Enter` — submit the current task prompt
+- `Enter` / `Shift+Enter` — send message / insert newline in the multiline composer (click `Stop` to cancel an in-flight run)
+- `Ctrl+N` — start a new chat session
 - `F5` — run the `doctor` workspace/configuration check
-- `Ctrl+L` — clear execution history
+- `Ctrl+L` — clear the active session history
+
+### Working Toolbelt & Permission Modes
+
+`leuild-Builder` ships 8 workspace tools with parallel multi-tool calling and recoverable tool-error feedback:
+
+- **Read-only (`[read]`)**: `list_dir` (recursive tree), `search_files` (codebase text search), `read_file` (optional `start_line`/`end_line` slicing), `workspace_info`, `echo`
+- **Workspace write (`[write]`)**: `write_file` (create/overwrite with diff preview), `edit_file` (exact search-and-replace with unified diff and CRLF preservation; refuses path traversal, symlinks/junctions escaping workspace, and `.git` writes)
+- **Shell execution (`[shell]`)**: `run_command` (PowerShell on Windows / `sh` on Unix, bounded output, timeout, and process-tree cancellation; runs with host user permissions and is explicitly flagged in the approval card)
+
+Three permission modes control tool authorization (`LEUILD_PERMISSION_MODE` or `--mode` or the GUI selector):
+- **`ask`** (default) — read/search tools run automatically; file writes and shell commands pause for an interactive Approval Card (**Approve Once** / **Allow This Session** / **Deny** with optional feedback)
+- **`workspace-write`** — workspace file writes auto-approve; shell commands still require confirmation
+- **`read-only`** — blocks all writes and shell commands (also enforced automatically on unauthenticated local HTTP `POST /run`)
+
+### Local Persistence & Encrypted API Keys
+
+Desktop preferences (`settings.json`) and multi-turn chat sessions (`sessions/*.json`) are stored automatically in your OS user profile (`%APPDATA%\leuild-builder` on Windows, `~/.config/leuild-builder` on Linux, `~/Library/Application Support/leuild-builder` on macOS) — never inside your project repository.
+Checking **Remember key locally** saves API keys scoped by `(protocol, endpoint origin)` using **Windows DPAPI (`CurrentUser`)** on Windows or `0600` owner-only files on Unix, while still honoring environment variables.
 
 ### Connect Remote LLM APIs (Client)
 
@@ -140,7 +160,8 @@ cargo build --no-default-features --bin leuild-builder-cli
 | HTTP Server | `src/server.rs` | Loopback HTTP/1.1 JSON server (`TcpListener`) with Bearer auth and `Drop` port release |
 | Agent Core | `src/agent.rs` | Bounded `think -> act -> observe` execution loop and `StepRecord` / `RunReport` |
 | Provider Base | `src/provider.rs` | `Provider` trait, structured tool-call messages, and offline `LocalRuleProvider` |
-| Tools | `src/tools.rs` | `Tool` trait, JSON Schema specs, deterministic `ToolRegistry`, and built-in read-only tools |
+| Storage | `src/storage.rs` | Atomic settings/session persistence and OS-encrypted `(protocol, origin)` API key storage |
+| Tools | `src/tools.rs` | `Tool` trait, `ToolSafety`, `ToolRegistry`, unified diff, confined read/write/edit/search/list tools, and cancellable `run_command` |
 | Config | `src/config.rs` | `ApiProtocol`, redacted `AgentConfig`, and `LEUILD_*` environment variable parsing |
 | Error | `src/error.rs` | Unified `AgentError` enum and crate `Result<T>` alias |
 
@@ -168,6 +189,7 @@ leuild-Builder/
 │   ├── main.rs
 │   ├── provider.rs
 │   ├── server.rs
+│   ├── storage.rs
 │   └── tools.rs
 └── tests/
     └── agent_integration.rs
@@ -182,7 +204,8 @@ leuild-Builder/
 |---|---|---|
 | `LEUILD_AGENT_NAME` | `leuild-builder` | Display name embedded in the system prompt |
 | `LEUILD_WORKSPACE` | Current directory | Workspace root enforced by built-in tools |
-| `LEUILD_MAX_STEPS` | `8` | Step budget per task (`1..=128`) |
+| `LEUILD_MAX_STEPS` | `24` | Step budget per task (`1..=128`) |
+| `LEUILD_PERMISSION_MODE` | `ask` | Tool permission mode (`ask` / `workspace-write` / `read-only`) |
 | `LEUILD_PROVIDER` | `local-rule` | Active protocol (`local-rule` / `openai` / `gemini` / `anthropic`) |
 | `LEUILD_API_BASE_URL` | Protocol default | Custom API base URL (`http://` or `https://`) |
 | `LEUILD_API_KEY` | Protocol env fallback | API key (falls back to `OPENAI_API_KEY` / `GEMINI_API_KEY` / `ANTHROPIC_API_KEY`) |

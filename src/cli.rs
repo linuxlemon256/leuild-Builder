@@ -362,7 +362,13 @@ pub fn dispatch(command: Command, mut config: AgentConfig, out: &mut dyn Write) 
             let registry = ToolRegistry::with_defaults();
             writeln!(out, "Registered tools ({}):", registry.len())?;
             for spec in registry.specs() {
-                writeln!(out, "- {}: {}", spec.name, spec.description)?;
+                writeln!(
+                    out,
+                    "- {} [{}]: {}",
+                    spec.name,
+                    spec.safety.as_str(),
+                    spec.description
+                )?;
             }
             Ok(())
         }
@@ -396,6 +402,7 @@ pub fn dispatch(command: Command, mut config: AgentConfig, out: &mut dyn Write) 
             writeln!(out, "  api_base:   {base_url_display}")?;
             writeln!(out, "  api_key:    {key_display}")?;
             writeln!(out, "  model:      {}", config.model)?;
+            writeln!(out, "  mode:       {}", config.permission_mode.as_str())?;
             writeln!(out, "  max_steps:  {}", config.max_steps)?;
             writeln!(out, "  verbose:    {}", config.verbose)?;
             writeln!(out, "  tools:      {}", registry.len())?;

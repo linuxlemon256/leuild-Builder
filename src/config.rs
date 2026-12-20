@@ -9,7 +9,7 @@ use crate::error::{AgentError, Result};
 /// Default name assigned to the agent instance.
 pub const DEFAULT_AGENT_NAME: &str = "leuild-builder";
 /// Default maximum number of reasoning/tool steps per task.
-pub const DEFAULT_MAX_STEPS: usize = 8;
+pub const DEFAULT_MAX_STEPS: usize = 24;
 /// Upper bound on step budget to prevent accidental runaway loops.
 pub const MAX_ALLOWED_STEPS: usize = 128;
 /// Default offline provider model identifier.
@@ -31,9 +31,17 @@ const MAX_MODEL_NAME_LEN: usize = 128;
 #[serde(rename_all = "kebab-case")]
 pub enum ApiProtocol {
     #[default]
+    #[serde(alias = "local", alias = "offline")]
     LocalRule,
+    #[serde(
+        rename = "openai-compatible",
+        alias = "openai",
+        alias = "open-ai-compatible"
+    )]
     OpenAiCompatible,
+    #[serde(alias = "google")]
     Gemini,
+    #[serde(alias = "claude")]
     Anthropic,
 }
 
@@ -104,6 +112,45 @@ impl fmt::Display for ApiProtocol {
     }
 }
 
+/// Controls which categories of tools execute automatically or require confirmation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PermissionMode {
+    ReadOnly,
+    #[default]
+    Ask,
+    WorkspaceWrite,
+}
+
+impl PermissionMode {
+    pub const ALL: [Self; 3] = [Self::Ask, Self::WorkspaceWrite, Self::ReadOnly];
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "read-only" | "readonly" | "read_only" | "ro" => Some(Self::ReadOnly),
+            "ask" | "confirm" | "prompt" => Some(Self::Ask),
+            "workspace-write" | "workspace_write" | "write" | "edit" => {
+                Some(Self::WorkspaceWrite)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "read-only",
+            Self::Ask => "ask",
+            Self::WorkspaceWrite => "workspace-write",
+        }
+    }
+}
+
+impl fmt::Display for PermissionMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Runtime configuration for [`crate::Agent`], remote LLM providers, and CLI/GUI.
 #[derive(Clone, PartialEq, Eq)]
 pub struct AgentConfig {
@@ -116,6 +163,7 @@ pub struct AgentConfig {
     pub model: String,
     pub timeout_secs: u64,
     pub max_tokens: u32,
+    pub permission_mode: PermissionMode,
     pub verbose: bool,
 }
 
@@ -135,6 +183,7 @@ impl fmt::Debug for AgentConfig {
             .field("model", &self.model)
             .field("timeout_secs", &self.timeout_secs)
             .field("max_tokens", &self.max_tokens)
+            .field("permission_mode", &self.permission_mode)
             .field("verbose", &self.verbose)
             .finish()
     }
@@ -152,6 +201,7 @@ impl Default for AgentConfig {
             model: DEFAULT_MODEL.to_string(),
             timeout_secs: DEFAULT_TIMEOUT_SECS,
             max_tokens: DEFAULT_MAX_TOKENS,
+            permission_mode: PermissionMode::default(),
             verbose: false,
         }
     }
@@ -309,6 +359,15 @@ impl AgentConfig {
                 ))
             })?;
             config.max_tokens = parsed;
+        }
+
+        if let Some(raw_mode) = lookup("LEUILD_PERMISSION_MODE")? {
+            let mode = PermissionMode::parse(&raw_mode).ok_or_else(|| {
+                AgentError::Config(format!(
+                    "LEUILD_PERMISSION_MODE must be one of read-only/ask/workspace-write, got '{raw_mode}'"
+                ))
+            })?;
+            config.permission_mode = mode;
         }
 
         if let Some(raw_verbose) = lookup("LEUILD_VERBOSE")? {

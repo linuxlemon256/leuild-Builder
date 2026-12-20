@@ -14,7 +14,7 @@
 
 `leuild-Builder` 基于同一套 Rust 核心库同时提供两个原生可执行程序：
 
-- **`leuild-builder`**：原生桌面图形工作台（基于 `eframe` / `egui` 与 OpenGL `glow` 后端，内置系统字体中文回退与中英双界面一键切换），侧栏直接支持多协议大模型配置与本地 HTTP API 服务启停。
+- **`leuild-builder`**：原生桌面工作型 Agent 工作台（基于 `eframe` / `egui` 与 OpenGL `glow` 后端，内置系统字体中文回退与中英一键切换），支持多轮持久化会话、完整代码工作工具箱（`list_dir` / `search_files` / 行号 `read_file` / `write_file` / `edit_file` / `run_command`）、带 Diff 预览的实时审批卡、可随时停止的执行流、可选本机系统加密记住 API 密钥，以及本地 HTTP API 服务启停。
 - **`leuild-builder-cli`**：适合脚本与终端调用的命令行工具，支持 `run`、`serve`、`tools`、`doctor`、`version` 与 `help`。
 
 ```mermaid
@@ -54,11 +54,31 @@ flowchart LR
 ```
 
 桌面工作台快捷操作：
+- 左侧 `会话` / `配置` 双页签：快速切换历史多轮对话，或调整模型接口、权限模式与本地服务
 - 顶栏 `中文` / `EN` 按钮：实时切换简体中文与英文界面（默认英文）
 - 顶栏 `Dark` / `Light`（`深色` / `浅色`）按钮：切换暖纸白与深石墨主题
-- `Enter`：提交当前任务提示词
+- `Enter` / `Shift+Enter`：发送消息 / 多行输入换行（运行中点击 `停止` 可立即中断）
+- `Ctrl+N`：新建多轮会话
 - `F5`：执行 `doctor` 工作区与配置体检
-- `Ctrl+L`：清空当前执行记录
+- `Ctrl+L`：清空当前会话记录
+
+### 内置工作工具箱与权限模式
+
+`leuild-Builder` 内置 8 个工作工具，支持单轮多工具并行调用与工具报错自愈反馈：
+
+- **只读检查（`[只读]`）**：`list_dir`（递归目录树）、`search_files`（全库代码检索）、`read_file`（支持 `start_line`/`end_line` 行号分片精读）、`workspace_info`、`echo`
+- **工作区写入（`[写入]`）**：`write_file`（创建/覆盖文件并生成 Diff 预览）、`edit_file`（精确替换与统一 Diff，自动适配 CRLF；拦截越界路径、符号链接/Junction 逃逸与 `.git` 目录写入）
+- **命令执行（`[命令]`）**：`run_command`（Windows 调用无黑框 PowerShell，Unix 调用 `sh`，支持超时强杀子进程树与有界输出；以当前系统用户权限运行并在审批卡片中显式提示）
+
+提供三种权限模式（支持 GUI 选择、`--mode` 参数与 `LEUILD_PERMISSION_MODE` 环境变量）：
+- **`ask`**（默认）：只读/搜索工具自动执行；写文件与执行命令前暂停并弹出审批卡（支持 **本次同意 / 本会话放行 / 拒绝并附带反馈**）
+- **`workspace-write`**：工作区内写改文件自动放行，执行 Shell 命令前仍需确认
+- **`read-only`**：严格禁止写入与命令执行（未设置 Bearer 令牌的本地 HTTP `POST /run` 会自动强制降级为只读模式）
+
+### 本地持久化与系统加密密钥存储
+
+桌面端偏好配置（`settings.json`）与多轮会话记录（`sessions/*.json`）自动保存在操作系统用户目录（Windows 位于 `%APPDATA%\leuild-builder`，Linux 位于 `~/.config/leuild-builder`，macOS 位于 `~/Library/Application Support/leuild-builder`），绝不写入项目代码仓库。
+勾选 **记住密钥（本机用户级加密保存）** 后，API 密钥按 `(协议, 端点 Origin)` 独立隔离存储：Windows 使用系统原生 **DPAPI (`CurrentUser`)** 加密落盘，Unix 使用 `0600` 仅属主可读权限保存，且继续兼容环境变量。
 
 ### 接入远程大模型 API（客户端）
 
@@ -140,7 +160,8 @@ cargo build --no-default-features --bin leuild-builder-cli
 | 本地服务端 | `src/server.rs` | 回环 HTTP/1.1 JSON 服务端（`TcpListener`），支持 Bearer 鉴权与 `Drop` 自动释放端口 |
 | Agent 核心 | `src/agent.rs` | 有界 `思考 -> 执行 -> 观察` 循环及 `StepRecord` / `RunReport` 记录 |
 | 提供方基类 | `src/provider.rs` | `Provider` trait、结构化工具调用消息与离线 `LocalRuleProvider` |
-| 工具系统 | `src/tools.rs` | `Tool` trait、JSON Schema 描述、有序 `ToolRegistry` 与内置只读安全工具 |
+| 持久化存储 | `src/storage.rs` | 原子写盘的设置/多轮会话存档与按 `(协议, Origin)` 隔离的系统加密密钥存储 |
+| 工具系统 | `src/tools.rs` | `Tool` trait、`ToolSafety`、`ToolRegistry`、统一 Diff 与完整读写/搜索/目录树/可中断命令工具箱 |
 | 配置管理 | `src/config.rs` | `ApiProtocol`、脱敏 `AgentConfig` 与 `LEUILD_*` 环境变量解析 |
 | 错误定义 | `src/error.rs` | 统一 `AgentError` 枚举与全局 `Result<T>` 别名 |
 
@@ -168,6 +189,7 @@ leuild-Builder/
 │   ├── main.rs
 │   ├── provider.rs
 │   ├── server.rs
+│   ├── storage.rs
 │   └── tools.rs
 └── tests/
     └── agent_integration.rs
@@ -182,7 +204,8 @@ leuild-Builder/
 |---|---|---|
 | `LEUILD_AGENT_NAME` | `leuild-builder` | 写入系统提示词的 Agent 名称 |
 | `LEUILD_WORKSPACE` | 当前工作目录 | 内置工具强制隔离的工作区根目录 |
-| `LEUILD_MAX_STEPS` | `8` | 单次任务最大步数预算（`1..=128`） |
+| `LEUILD_MAX_STEPS` | `24` | 单次任务最大步数预算（`1..=128`） |
+| `LEUILD_PERMISSION_MODE` | `ask` | 工具权限模式（`ask` / `workspace-write` / `read-only`） |
 | `LEUILD_PROVIDER` | `local-rule` | 当前模型协议（`local-rule` / `openai` / `gemini` / `anthropic`） |
 | `LEUILD_API_BASE_URL` | 协议默认地址 | 自定义接口基址（`http://` 或 `https://`） |
 | `LEUILD_API_KEY` | 按协议回退 | 模型 API 密钥（自动回退 `OPENAI_API_KEY` / `GEMINI_API_KEY` / `ANTHROPIC_API_KEY`） |

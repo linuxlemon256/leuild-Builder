@@ -9,12 +9,19 @@ pub mod gui;
 pub mod llm;
 pub mod provider;
 pub mod server;
+pub mod storage;
 pub mod tools;
 
-pub use agent::{Agent, RunReport, StepRecord};
-pub use config::{AgentConfig, ApiProtocol};
+pub use agent::{
+    Agent, AgentEvent, ApprovalDecision, ApprovalRequest, RunHooks, RunReport, SessionApprovals,
+    StepRecord,
+};
+pub use config::{AgentConfig, ApiProtocol, PermissionMode};
 pub use error::{AgentError, Result};
 pub use llm::{DynamicProvider, HttpLlmProvider};
-pub use provider::{AgentAction, LocalRuleProvider, Message, Provider, ProviderRequest, Role};
+pub use provider::{
+    AgentAction, LocalRuleProvider, Message, Provider, ProviderRequest, Role, ToolCall,
+};
 pub use server::{ServerConfig, ServerHandle, start_server};
-pub use tools::{Tool, ToolContext, ToolInput, ToolOutput, ToolRegistry, ToolSpec};
+pub use storage::{AppSettings, ChatSession, LocalStorage, SessionSummary, StoredTurn, TurnStatus};
+pub use tools::{Tool, ToolContext, ToolInput, ToolOutput, ToolRegistry, ToolSafety, ToolSpec};

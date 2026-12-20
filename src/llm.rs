@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
@@ -9,14 +10,16 @@ use crate::config::{
     AgentConfig, ApiProtocol, is_loopback_url, validate_http_url, validate_model_name,
 };
 use crate::error::{AgentError, Result};
-use crate::provider::{AgentAction, LocalRuleProvider, Provider, ProviderRequest, Role};
-use crate::tools::ToolInput;
+use crate::provider::{
+    AgentAction, LocalRuleProvider, Provider, ProviderRequest, Role, ToolCall,
+    normalize_tool_arguments,
+};
 
 const ANTHROPIC_API_VERSION: &str = "2023-06-01";
 const MAX_ERROR_SNIPPET_CHARS: usize = 320;
 
 /// Multi-protocol HTTP LLM provider supporting OpenAI-compatible, Gemini native,
-/// and Anthropic native APIs with full tool-calling round trips.
+/// and Anthropic native APIs with full single- and multi-tool calling round trips.
 pub struct HttpLlmProvider {
     protocol: ApiProtocol,
     base_url: String,
@@ -274,6 +277,7 @@ impl Provider for DynamicProvider {
 pub fn build_openai_request(request: &ProviderRequest<'_>, max_tokens: u32) -> Value {
     let mut messages = Vec::with_capacity(request.messages.len());
     let mut call_seq: usize = 0;
+    let mut pending_call_ids: VecDeque<String> = VecDeque::new();
     let mut last_call_id = "call_1".to_string();
 
     for msg in request.messages {
@@ -287,29 +291,36 @@ pub fn build_openai_request(request: &ProviderRequest<'_>, max_tokens: u32) -> V
                 "content": msg.content,
             })),
             Role::Assistant => {
-                if let Some(tool_name) = &msg.tool_name {
-                    call_seq += 1;
-                    let call_id = msg
-                        .tool_call_id
-                        .clone()
-                        .unwrap_or_else(|| format!("call_{call_seq}"));
-                    last_call_id = call_id.clone();
-                    let args_obj = msg
-                        .tool_args
-                        .as_ref()
-                        .map(map_to_json_object)
-                        .unwrap_or_else(|| json!({}));
-                    messages.push(json!({
-                        "role": "assistant",
-                        "content": Value::Null,
-                        "tool_calls": [{
+                let calls = msg.effective_tool_calls();
+                if !calls.is_empty() {
+                    pending_call_ids.clear();
+                    let mut tool_calls_json = Vec::with_capacity(calls.len());
+                    for call in calls {
+                        call_seq += 1;
+                        let call_id = call
+                            .call_id
+                            .unwrap_or_else(|| format!("call_{call_seq}"));
+                        last_call_id = call_id.clone();
+                        pending_call_ids.push_back(call_id.clone());
+                        let args_obj = normalize_tool_arguments(call.arguments);
+                        tool_calls_json.push(json!({
                             "id": call_id,
                             "type": "function",
                             "function": {
-                                "name": tool_name,
+                                "name": call.name,
                                 "arguments": args_obj.to_string(),
                             }
-                        }]
+                        }));
+                    }
+                    let content_val = if msg.content.trim().is_empty() {
+                        Value::Null
+                    } else {
+                        json!(msg.content)
+                    };
+                    messages.push(json!({
+                        "role": "assistant",
+                        "content": content_val,
+                        "tool_calls": tool_calls_json,
                     }));
                 } else {
                     messages.push(json!({
@@ -319,10 +330,16 @@ pub fn build_openai_request(request: &ProviderRequest<'_>, max_tokens: u32) -> V
                 }
             }
             Role::Tool => {
-                let call_id = msg
-                    .tool_call_id
-                    .as_deref()
-                    .unwrap_or(last_call_id.as_str());
+                let call_id = if let Some(explicit) = msg.tool_call_id.clone() {
+                    if let Some(pos) = pending_call_ids.iter().position(|id| id == &explicit) {
+                        pending_call_ids.remove(pos);
+                    }
+                    explicit
+                } else {
+                    pending_call_ids
+                        .pop_front()
+                        .unwrap_or_else(|| last_call_id.clone())
+                };
                 messages.push(json!({
                     "role": "tool",
                     "tool_call_id": call_id,
@@ -369,43 +386,7 @@ pub fn parse_openai_response(body: &Value) -> Result<AgentAction> {
             AgentError::Provider("openai response missing choices[0].message".to_string())
         })?;
 
-    if let Some(tool_calls) = message.get("tool_calls").and_then(Value::as_array)
-        && let Some(first_call) = tool_calls.first()
-    {
-        let call_id = first_call
-            .get("id")
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned);
-        let func = first_call.get("function").ok_or_else(|| {
-            AgentError::Provider("openai tool_call missing function field".to_string())
-        })?;
-        let name = func
-            .get("name")
-            .and_then(Value::as_str)
-            .filter(|n| !n.trim().is_empty())
-            .ok_or_else(|| {
-                AgentError::Provider("openai tool_call missing function name".to_string())
-            })?
-            .to_string();
-
-        let input = match func.get("arguments") {
-            Some(Value::String(raw_json)) => match serde_json::from_str::<Value>(raw_json) {
-                Ok(parsed) => ToolInput::from_json_value(&parsed),
-                Err(_) => ToolInput::from_raw(raw_json.clone()),
-            },
-            Some(other) => ToolInput::from_json_value(other),
-            None => ToolInput::default(),
-        };
-
-        return Ok(AgentAction::CallTool {
-            call_id,
-            name,
-            input,
-            thought_signature: None,
-        });
-    }
-
-    let answer = match message.get("content") {
+    let text = match message.get("content") {
         Some(Value::String(text)) => text.clone(),
         Some(Value::Array(parts)) => parts
             .iter()
@@ -414,21 +395,79 @@ pub fn parse_openai_response(body: &Value) -> Result<AgentAction> {
             .join("\n"),
         _ => String::new(),
     };
+    let assistant_text = (!text.trim().is_empty()).then_some(text.clone());
 
-    if answer.trim().is_empty() {
+    if let Some(tool_calls) = message.get("tool_calls").and_then(Value::as_array)
+        && !tool_calls.is_empty()
+    {
+        let mut parsed_calls = Vec::with_capacity(tool_calls.len());
+        for tc in tool_calls {
+            let call_id = tc.get("id").and_then(Value::as_str).map(ToOwned::to_owned);
+            let func = tc.get("function").ok_or_else(|| {
+                AgentError::Provider("openai tool_call missing function field".to_string())
+            })?;
+            let name = func
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|n| !n.trim().is_empty())
+                .ok_or_else(|| {
+                    AgentError::Provider("openai tool_call missing function name".to_string())
+                })?
+                .to_string();
+
+            let arguments = match func.get("arguments") {
+                Some(Value::String(raw_json)) => match serde_json::from_str::<Value>(raw_json) {
+                    Ok(parsed) => normalize_tool_arguments(parsed),
+                    Err(_) if raw_json.trim().is_empty() => json!({}),
+                    Err(_) => json!({ "input": raw_json }),
+                },
+                Some(other) => normalize_tool_arguments(other.clone()),
+                None => json!({}),
+            };
+
+            parsed_calls.push(ToolCall {
+                call_id,
+                name,
+                arguments,
+                thought_signature: None,
+            });
+        }
+
+        return Ok(AgentAction::ToolCalls {
+            assistant_text,
+            calls: parsed_calls,
+        });
+    }
+
+    if text.trim().is_empty() {
         return Err(AgentError::Provider(
             "openai response contained neither tool_calls nor text content".to_string(),
         ));
     }
 
-    Ok(AgentAction::FinalAnswer(answer))
+    Ok(AgentAction::FinalAnswer(text))
 }
 
 /// Builds a Gemini native `v1beta` `generateContent` JSON request body using
-/// `parametersJsonSchema` and preserving optional `thoughtSignature` & `id` fields.
+/// `parametersJsonSchema`, grouped parallel `functionCall`/`functionResponse` parts,
+/// and preserving optional `thoughtSignature` & `id` fields.
 pub fn build_gemini_request(request: &ProviderRequest<'_>, max_tokens: u32) -> Value {
     let mut system_parts = Vec::new();
-    let mut contents = Vec::new();
+    let mut contents: Vec<Value> = Vec::new();
+
+    let push_content = |contents: &mut Vec<Value>, role: &str, mut parts: Vec<Value>| {
+        if let Some(last) = contents.last_mut()
+            && last.get("role").and_then(Value::as_str) == Some(role)
+            && let Some(existing_parts) = last.get_mut("parts").and_then(Value::as_array_mut)
+        {
+            existing_parts.append(&mut parts);
+            return;
+        }
+        contents.push(json!({
+            "role": role,
+            "parts": parts,
+        }));
+    };
 
     for msg in request.messages {
         match msg.role {
@@ -436,38 +475,32 @@ pub fn build_gemini_request(request: &ProviderRequest<'_>, max_tokens: u32) -> V
                 system_parts.push(json!({ "text": msg.content }));
             }
             Role::User => {
-                contents.push(json!({
-                    "role": "user",
-                    "parts": [{ "text": msg.content }],
-                }));
+                push_content(&mut contents, "user", vec![json!({ "text": msg.content })]);
             }
             Role::Assistant => {
-                if let Some(tool_name) = &msg.tool_name {
-                    let args_obj = msg
-                        .tool_args
-                        .as_ref()
-                        .map(map_to_json_object)
-                        .unwrap_or_else(|| json!({}));
-                    let mut fc = Map::new();
-                    fc.insert("name".to_string(), json!(tool_name));
-                    fc.insert("args".to_string(), args_obj);
-                    if let Some(call_id) = &msg.tool_call_id {
-                        fc.insert("id".to_string(), json!(call_id));
+                let calls = msg.effective_tool_calls();
+                if !calls.is_empty() {
+                    let mut parts = Vec::with_capacity(calls.len() + 1);
+                    if !msg.content.trim().is_empty() {
+                        parts.push(json!({ "text": msg.content }));
                     }
-                    let mut part = Map::new();
-                    part.insert("functionCall".to_string(), Value::Object(fc));
-                    if let Some(sig) = &msg.thought_signature {
-                        part.insert("thoughtSignature".to_string(), json!(sig));
+                    for call in calls {
+                        let mut fc = Map::new();
+                        fc.insert("name".to_string(), json!(call.name));
+                        fc.insert("args".to_string(), normalize_tool_arguments(call.arguments));
+                        if let Some(call_id) = &call.call_id {
+                            fc.insert("id".to_string(), json!(call_id));
+                        }
+                        let mut part = Map::new();
+                        part.insert("functionCall".to_string(), Value::Object(fc));
+                        if let Some(sig) = &call.thought_signature {
+                            part.insert("thoughtSignature".to_string(), json!(sig));
+                        }
+                        parts.push(Value::Object(part));
                     }
-                    contents.push(json!({
-                        "role": "model",
-                        "parts": [Value::Object(part)],
-                    }));
+                    push_content(&mut contents, "model", parts);
                 } else {
-                    contents.push(json!({
-                        "role": "model",
-                        "parts": [{ "text": msg.content }],
-                    }));
+                    push_content(&mut contents, "model", vec![json!({ "text": msg.content })]);
                 }
             }
             Role::Tool => {
@@ -478,10 +511,11 @@ pub fn build_gemini_request(request: &ProviderRequest<'_>, max_tokens: u32) -> V
                 if let Some(call_id) = &msg.tool_call_id {
                     fr.insert("id".to_string(), json!(call_id));
                 }
-                contents.push(json!({
-                    "role": "user",
-                    "parts": [{ "functionResponse": Value::Object(fr) }],
-                }));
+                push_content(
+                    &mut contents,
+                    "user",
+                    vec![json!({ "functionResponse": Value::Object(fr) })],
+                );
             }
         }
     }
@@ -533,6 +567,9 @@ pub fn parse_gemini_response(body: &Value) -> Result<AgentAction> {
             AgentError::Provider("gemini response missing candidates[0].content.parts".to_string())
         })?;
 
+    let mut calls = Vec::new();
+    let mut visible_texts = Vec::new();
+
     for part in parts {
         if let Some(fc) = part.get("functionCall") {
             let name = fc
@@ -551,90 +588,157 @@ pub fn parse_gemini_response(body: &Value) -> Result<AgentAction> {
                 .get("thoughtSignature")
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned);
-            let input = fc
+            let arguments = fc
                 .get("args")
-                .map(ToolInput::from_json_value)
-                .unwrap_or_default();
-            return Ok(AgentAction::CallTool {
+                .cloned()
+                .map(normalize_tool_arguments)
+                .unwrap_or_else(|| json!({}));
+            calls.push(ToolCall {
                 call_id,
                 name,
-                input,
+                arguments,
                 thought_signature,
             });
+        } else if part.get("thought").and_then(Value::as_bool) != Some(true)
+            && let Some(t) = part.get("text").and_then(Value::as_str)
+            && !t.trim().is_empty()
+        {
+            visible_texts.push(t);
         }
     }
 
-    let text: String = parts
-        .iter()
-        .filter_map(|p| p.get("text").and_then(Value::as_str))
-        .collect::<Vec<_>>()
-        .join("\n");
+    let joined_text = visible_texts.join("\n");
+    let assistant_text = (!joined_text.trim().is_empty()).then_some(joined_text.clone());
 
-    if text.trim().is_empty() {
+    if !calls.is_empty() {
+        return Ok(AgentAction::ToolCalls {
+            assistant_text,
+            calls,
+        });
+    }
+
+    if joined_text.trim().is_empty() {
         return Err(AgentError::Provider(
             "gemini response contained neither functionCall nor text parts".to_string(),
         ));
     }
 
-    Ok(AgentAction::FinalAnswer(text))
+    Ok(AgentAction::FinalAnswer(joined_text))
 }
 
-/// Builds an Anthropic native `/v1/messages` JSON request body.
+/// Builds an Anthropic native `/v1/messages` JSON request body with grouped
+/// parallel `tool_use` / `tool_result` content blocks.
 pub fn build_anthropic_request(request: &ProviderRequest<'_>, max_tokens: u32) -> Value {
     let mut system_blocks = Vec::new();
-    let mut messages = Vec::new();
+    let mut messages: Vec<Value> = Vec::new();
     let mut call_seq: usize = 0;
+    let mut pending_call_ids: VecDeque<String> = VecDeque::new();
     let mut last_call_id = "toolu_1".to_string();
+
+    let push_blocks =
+        |messages: &mut Vec<Value>, role: &str, mut blocks: Vec<Value>, is_tool_result: bool| {
+            if let Some(last) = messages.last_mut()
+                && last.get("role").and_then(Value::as_str) == Some(role)
+            {
+                let existing = match last.get_mut("content") {
+                    Some(Value::Array(arr)) => arr,
+                    Some(Value::String(existing_text)) => {
+                        let initial = vec![json!({ "type": "text", "text": existing_text.clone() })];
+                        last["content"] = Value::Array(initial);
+                        last.get_mut("content")
+                            .and_then(Value::as_array_mut)
+                            .expect("just set array")
+                    }
+                    _ => {
+                        last["content"] = Value::Array(blocks);
+                        return;
+                    }
+                };
+                if is_tool_result {
+                    // Anthropic requires all `tool_result` blocks to precede plain text blocks
+                    // inside a merged `user` message.
+                    let insert_at = existing
+                        .iter()
+                        .take_while(|b| b.get("type").and_then(Value::as_str) == Some("tool_result"))
+                        .count();
+                    for (offset, block) in blocks.into_iter().enumerate() {
+                        existing.insert(insert_at + offset, block);
+                    }
+                } else {
+                    existing.append(&mut blocks);
+                }
+                return;
+            }
+            messages.push(json!({
+                "role": role,
+                "content": blocks,
+            }));
+        };
 
     for msg in request.messages {
         match msg.role {
             Role::System => system_blocks.push(msg.content.as_str()),
-            Role::User => messages.push(json!({
-                "role": "user",
-                "content": msg.content,
-            })),
+            Role::User => {
+                push_blocks(
+                    &mut messages,
+                    "user",
+                    vec![json!({ "type": "text", "text": msg.content })],
+                    false,
+                );
+            }
             Role::Assistant => {
-                if let Some(tool_name) = &msg.tool_name {
-                    call_seq += 1;
-                    let call_id = msg
-                        .tool_call_id
-                        .clone()
-                        .unwrap_or_else(|| format!("toolu_{call_seq}"));
-                    last_call_id = call_id.clone();
-                    let input_obj = msg
-                        .tool_args
-                        .as_ref()
-                        .map(map_to_json_object)
-                        .unwrap_or_else(|| json!({}));
-                    messages.push(json!({
-                        "role": "assistant",
-                        "content": [{
+                let calls = msg.effective_tool_calls();
+                if !calls.is_empty() {
+                    pending_call_ids.clear();
+                    let mut blocks = Vec::with_capacity(calls.len() + 1);
+                    if !msg.content.trim().is_empty() {
+                        blocks.push(json!({ "type": "text", "text": msg.content }));
+                    }
+                    for call in calls {
+                        call_seq += 1;
+                        let call_id = call
+                            .call_id
+                            .unwrap_or_else(|| format!("toolu_{call_seq}"));
+                        last_call_id = call_id.clone();
+                        pending_call_ids.push_back(call_id.clone());
+                        blocks.push(json!({
                             "type": "tool_use",
                             "id": call_id,
-                            "name": tool_name,
-                            "input": input_obj,
-                        }]
-                    }));
+                            "name": call.name,
+                            "input": normalize_tool_arguments(call.arguments),
+                        }));
+                    }
+                    push_blocks(&mut messages, "assistant", blocks, false);
                 } else {
-                    messages.push(json!({
-                        "role": "assistant",
-                        "content": msg.content,
-                    }));
+                    push_blocks(
+                        &mut messages,
+                        "assistant",
+                        vec![json!({ "type": "text", "text": msg.content })],
+                        false,
+                    );
                 }
             }
             Role::Tool => {
-                let call_id = msg
-                    .tool_call_id
-                    .as_deref()
-                    .unwrap_or(last_call_id.as_str());
-                messages.push(json!({
-                    "role": "user",
-                    "content": [{
+                let call_id = if let Some(explicit) = msg.tool_call_id.clone() {
+                    if let Some(pos) = pending_call_ids.iter().position(|id| id == &explicit) {
+                        pending_call_ids.remove(pos);
+                    }
+                    explicit
+                } else {
+                    pending_call_ids
+                        .pop_front()
+                        .unwrap_or_else(|| last_call_id.clone())
+                };
+                push_blocks(
+                    &mut messages,
+                    "user",
+                    vec![json!({
                         "type": "tool_result",
                         "tool_use_id": call_id,
                         "content": msg.content,
-                    }]
-                }));
+                    })],
+                    true,
+                );
             }
         }
     }
@@ -674,55 +778,64 @@ pub fn parse_anthropic_response(body: &Value) -> Result<AgentAction> {
             AgentError::Provider("anthropic response missing content array".to_string())
         })?;
 
+    let mut calls = Vec::new();
+    let mut texts = Vec::new();
+
     for block in blocks {
-        if block.get("type").and_then(Value::as_str) == Some("tool_use") {
-            let call_id = block
-                .get("id")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned);
-            let name = block
-                .get("name")
-                .and_then(Value::as_str)
-                .filter(|n| !n.trim().is_empty())
-                .ok_or_else(|| {
-                    AgentError::Provider("anthropic tool_use block missing name".to_string())
-                })?
-                .to_string();
-            let input = block
-                .get("input")
-                .map(ToolInput::from_json_value)
-                .unwrap_or_default();
-            return Ok(AgentAction::CallTool {
-                call_id,
-                name,
-                input,
-                thought_signature: None,
-            });
+        match block.get("type").and_then(Value::as_str) {
+            Some("tool_use") => {
+                let call_id = block
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned);
+                let name = block
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .filter(|n| !n.trim().is_empty())
+                    .ok_or_else(|| {
+                        AgentError::Provider("anthropic tool_use block missing name".to_string())
+                    })?
+                    .to_string();
+                let arguments = block
+                    .get("input")
+                    .cloned()
+                    .map(normalize_tool_arguments)
+                    .unwrap_or_else(|| json!({}));
+                calls.push(ToolCall {
+                    call_id,
+                    name,
+                    arguments,
+                    thought_signature: None,
+                });
+            }
+            Some("text") => {
+                if let Some(t) = block.get("text").and_then(Value::as_str)
+                    && !t.trim().is_empty()
+                {
+                    texts.push(t);
+                }
+            }
+            _ => {}
         }
     }
 
-    let text: String = blocks
-        .iter()
-        .filter(|b| b.get("type").and_then(Value::as_str) == Some("text"))
-        .filter_map(|b| b.get("text").and_then(Value::as_str))
-        .collect::<Vec<_>>()
-        .join("\n");
+    let joined_text = texts.join("\n");
+    let assistant_text = (!joined_text.trim().is_empty()).then_some(joined_text.clone());
 
-    if text.trim().is_empty() {
+    if !calls.is_empty() {
+        return Ok(AgentAction::ToolCalls {
+            assistant_text,
+            calls,
+        });
+    }
+
+    if joined_text.trim().is_empty() {
         return Err(AgentError::Provider(
             "anthropic response contained neither tool_use nor text blocks".to_string(),
         ));
     }
 
-    Ok(AgentAction::FinalAnswer(text))
-}
-
-fn map_to_json_object(map: &std::collections::BTreeMap<String, String>) -> Value {
-    let mut obj = Map::new();
-    for (k, v) in map {
-        obj.insert(k.clone(), Value::String(v.clone()));
-    }
-    Value::Object(obj)
+    Ok(AgentAction::FinalAnswer(joined_text))
 }
 
 fn extract_upstream_error(body: &str) -> String {
@@ -759,11 +872,22 @@ mod tests {
     use crate::tools::ToolRegistry;
 
     #[test]
-    fn openai_request_and_response_round_trip_tool_calls() {
+    fn openai_request_and_response_round_trip_multi_tool_calls() {
         let tools = ToolRegistry::with_defaults().specs();
         let messages = vec![
             Message::system("sys prompt"),
-            Message::user("read Cargo.toml"),
+            Message::user("read two files"),
+            Message::assistant_tool_calls(
+                Some("Checking both files.".to_string()),
+                vec![
+                    ToolCall::new("read_file", json!({ "path": "Cargo.toml", "start_line": 1 }))
+                        .with_id(Some("call_1".to_string())),
+                    ToolCall::new("list_dir", json!({ "max_depth": 2 }))
+                        .with_id(Some("call_2".to_string())),
+                ],
+            ),
+            Message::tool_result(Some("call_1".to_string()), "read_file", "cargo content"),
+            Message::tool_result(Some("call_2".to_string()), "list_dir", "src/"),
         ];
         let req = ProviderRequest {
             model: "gpt-4o-mini",
@@ -772,48 +896,69 @@ mod tests {
         };
         let payload = build_openai_request(&req, 1024);
         assert_eq!(payload["model"], "gpt-4o-mini");
-        assert_eq!(payload["tools"].as_array().map(Vec::len), Some(3));
+        assert_eq!(payload["messages"][2]["tool_calls"].as_array().map(Vec::len), Some(2));
+        assert_eq!(payload["messages"][3]["tool_call_id"], "call_1");
+        assert_eq!(payload["messages"][4]["tool_call_id"], "call_2");
 
         let resp = json!({
             "choices": [{
                 "message": {
                     "role": "assistant",
-                    "tool_calls": [{
-                        "id": "call_oai_1",
-                        "type": "function",
-                        "function": {
-                            "name": "read_file",
-                            "arguments": "{\"path\":\"Cargo.toml\"}"
+                    "content": "Running two tools.",
+                    "tool_calls": [
+                        {
+                            "id": "call_oai_1",
+                            "type": "function",
+                            "function": {
+                                "name": "read_file",
+                                "arguments": "{\"path\":\"Cargo.toml\",\"start_line\":1}"
+                            }
+                        },
+                        {
+                            "id": "call_oai_2",
+                            "type": "function",
+                            "function": {
+                                "name": "search_files",
+                                "arguments": "{\"query\":\"Agent\"}"
+                            }
                         }
-                    }]
+                    ]
                 }
             }]
         });
-        let action = parse_openai_response(&resp).expect("should parse tool call");
+        let action = parse_openai_response(&resp).expect("should parse multi tool calls");
         assert_eq!(
             action,
-            AgentAction::CallTool {
-                call_id: Some("call_oai_1".to_string()),
-                name: "read_file".to_string(),
-                input: ToolInput::from_json_value(&json!({"path": "Cargo.toml"})),
-                thought_signature: None,
+            AgentAction::ToolCalls {
+                assistant_text: Some("Running two tools.".to_string()),
+                calls: vec![
+                    ToolCall::new("read_file", json!({"path": "Cargo.toml", "start_line": 1}))
+                        .with_id(Some("call_oai_1".to_string())),
+                    ToolCall::new("search_files", json!({"query": "Agent"}))
+                        .with_id(Some("call_oai_2".to_string())),
+                ],
             }
         );
     }
 
     #[test]
-    fn gemini_request_uses_parameters_json_schema_and_thought_signature() {
+    fn gemini_request_groups_parallel_calls_and_preserves_thought_signature() {
         let tools = ToolRegistry::with_defaults().specs();
         let messages = vec![
             Message::system("be helpful"),
             Message::user("inspect workspace"),
-            Message::assistant_tool_call(
+            Message::assistant_tool_calls(
                 None,
-                "workspace_info",
-                Default::default(),
-                Some("sig_abc123".to_string()),
+                vec![
+                    ToolCall::new("workspace_info", json!({}))
+                        .with_thought_signature(Some("sig_1".to_string())),
+                    ToolCall::new("echo", json!({ "text": "ping" }))
+                        .with_id(Some("fc_2".to_string()))
+                        .with_thought_signature(Some("sig_2".to_string())),
+                ],
             ),
             Message::tool_result(None, "workspace_info", "entries: 2"),
+            Message::tool_result(Some("fc_2".to_string()), "echo", "ping"),
         ];
         let req = ProviderRequest {
             model: "gemini-2.5-flash",
@@ -822,64 +967,68 @@ mod tests {
         };
         let payload = build_gemini_request(&req, 2048);
         assert_eq!(payload["systemInstruction"]["parts"][0]["text"], "be helpful");
-        assert_eq!(
-            payload["contents"][1]["parts"][0]["functionCall"]["name"],
-            "workspace_info"
-        );
+        assert_eq!(payload["contents"].as_array().map(Vec::len), Some(3));
+        assert_eq!(payload["contents"][1]["parts"].as_array().map(Vec::len), Some(2));
+        assert_eq!(payload["contents"][1]["parts"][0]["thoughtSignature"], "sig_1");
         assert!(payload["contents"][1]["parts"][0]["functionCall"].get("id").is_none());
+        // Both tool responses must be grouped inside a single user turn.
+        assert_eq!(payload["contents"][2]["role"], "user");
+        assert_eq!(payload["contents"][2]["parts"].as_array().map(Vec::len), Some(2));
         assert_eq!(
-            payload["contents"][1]["parts"][0]["thoughtSignature"],
-            "sig_abc123"
-        );
-        assert_eq!(
-            payload["contents"][2]["parts"][0]["functionResponse"]["response"]["output"],
-            "entries: 2"
+            payload["contents"][2]["parts"][1]["functionResponse"]["id"],
+            "fc_2"
         );
         assert!(payload["tools"][0]["functionDeclarations"][0].get("parametersJsonSchema").is_some());
-        assert!(payload["tools"][0]["functionDeclarations"][0].get("parameters").is_none());
 
         let resp = json!({
             "candidates": [{
                 "content": {
                     "role": "model",
-                    "parts": [{
-                        "thoughtSignature": "sig_next",
-                        "functionCall": {
-                            "id": "fc_1",
-                            "name": "echo",
-                            "args": { "text": "gemini-ok" }
+                    "parts": [
+                        { "thought": true, "text": "internal scratchpad" },
+                        {
+                            "thoughtSignature": "sig_next",
+                            "functionCall": {
+                                "id": "fc_1",
+                                "name": "echo",
+                                "args": { "text": "gemini-ok" }
+                            }
                         }
-                    }]
+                    ]
                 }
             }]
         });
         let action = parse_gemini_response(&resp).expect("should parse functionCall");
         assert_eq!(
             action,
-            AgentAction::CallTool {
-                call_id: Some("fc_1".to_string()),
-                name: "echo".to_string(),
-                input: ToolInput::from_json_value(&json!({"text": "gemini-ok"})),
-                thought_signature: Some("sig_next".to_string()),
+            AgentAction::ToolCalls {
+                assistant_text: None,
+                calls: vec![
+                    ToolCall::new("echo", json!({"text": "gemini-ok"}))
+                        .with_id(Some("fc_1".to_string()))
+                        .with_thought_signature(Some("sig_next".to_string())),
+                ],
             }
         );
     }
 
     #[test]
-    fn anthropic_request_and_response_round_trip_tool_use() {
+    fn anthropic_request_groups_parallel_tool_results_into_single_user_turn() {
         let tools = ToolRegistry::with_defaults().specs();
         let messages = vec![
             Message::system("claude sys"),
-            Message::user("echo hi"),
-            Message::assistant_tool_call(
-                Some("toolu_1".to_string()),
-                "echo",
-                [("text".to_string(), "hi".to_string())]
-                    .into_iter()
-                    .collect(),
-                None,
+            Message::user("echo twice"),
+            Message::assistant_tool_calls(
+                Some("Echoing twice.".to_string()),
+                vec![
+                    ToolCall::new("echo", json!({ "text": "one" }))
+                        .with_id(Some("toolu_1".to_string())),
+                    ToolCall::new("echo", json!({ "text": "two" }))
+                        .with_id(Some("toolu_2".to_string())),
+                ],
             ),
-            Message::tool_result(Some("toolu_1".to_string()), "echo", "hi"),
+            Message::tool_result(Some("toolu_1".to_string()), "echo", "one"),
+            Message::tool_result(Some("toolu_2".to_string()), "echo", "two"),
         ];
         let req = ProviderRequest {
             model: "claude-sonnet-4-5",
@@ -888,24 +1037,28 @@ mod tests {
         };
         let payload = build_anthropic_request(&req, 2048);
         assert_eq!(payload["system"], "claude sys");
-        assert_eq!(payload["messages"][1]["content"][0]["type"], "tool_use");
-        assert_eq!(payload["messages"][2]["content"][0]["type"], "tool_result");
-        assert_eq!(payload["tools"][0]["name"], "echo");
+        assert_eq!(payload["messages"].as_array().map(Vec::len), Some(3));
+        assert_eq!(payload["messages"][1]["content"].as_array().map(Vec::len), Some(3));
+        assert_eq!(payload["messages"][2]["role"], "user");
+        assert_eq!(payload["messages"][2]["content"].as_array().map(Vec::len), Some(2));
+        assert_eq!(payload["messages"][2]["content"][1]["tool_use_id"], "toolu_2");
 
         let resp = json!({
             "content": [
                 { "type": "text", "text": "Let me echo that." },
-                { "type": "tool_use", "id": "toolu_2", "name": "echo", "input": { "text": "claude-ok" } }
+                { "type": "tool_use", "id": "toolu_a", "name": "echo", "input": { "text": "a" } },
+                { "type": "tool_use", "id": "toolu_b", "name": "echo", "input": { "text": "b" } }
             ]
         });
-        let action = parse_anthropic_response(&resp).expect("should parse tool_use");
+        let action = parse_anthropic_response(&resp).expect("should parse multi tool_use");
         assert_eq!(
             action,
-            AgentAction::CallTool {
-                call_id: Some("toolu_2".to_string()),
-                name: "echo".to_string(),
-                input: ToolInput::from_json_value(&json!({"text": "claude-ok"})),
-                thought_signature: None,
+            AgentAction::ToolCalls {
+                assistant_text: Some("Let me echo that.".to_string()),
+                calls: vec![
+                    ToolCall::new("echo", json!({"text": "a"})).with_id(Some("toolu_a".to_string())),
+                    ToolCall::new("echo", json!({"text": "b"})).with_id(Some("toolu_b".to_string())),
+                ],
             }
         );
     }

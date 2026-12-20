@@ -10,6 +10,7 @@ pub enum AgentError {
     ToolExecution { tool: String, message: String },
     Provider(String),
     MaxStepsExceeded(usize),
+    Cancelled,
     Io(io::Error),
 }
 
@@ -29,6 +30,7 @@ impl fmt::Display for AgentError {
             Self::MaxStepsExceeded(limit) => {
                 write!(f, "agent exceeded maximum step budget ({limit})")
             }
+            Self::Cancelled => write!(f, "agent run cancelled by user"),
             Self::Io(err) => write!(f, "I/O error: {err}"),
         }
     }
